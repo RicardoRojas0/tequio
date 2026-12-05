@@ -109,9 +109,12 @@ fn plans_the_example_against_an_existing_setup() {
         "+ docs (http: https://mcp.example.com/mcp)",
         "persona → ",
         "+ tequio persona block",
-        "skills → not managed by this version yet (sdd)",
+        "skills → ",
+        "+ /sdd",
+        "+ /sdd-aprobar",
+        "+ /sdd-cancelar",
         "flow → not managed by this version yet (enforce)",
-        "4 to add, 1 to change, 0 to remove, 1 unchanged.",
+        "7 to add, 1 to change, 0 to remove, 1 unchanged.",
     ] {
         assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
     }
@@ -143,7 +146,7 @@ fn plan_works_without_any_claude_code_files() {
         .unwrap();
 
     assert!(output.status.success(), "{}", stderr(&output));
-    assert!(stdout(&output).contains("6 to add, 0 to change, 0 to remove, 0 unchanged"));
+    assert!(stdout(&output).contains("9 to add, 0 to change, 0 to remove, 0 unchanged"));
     assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
 }
 

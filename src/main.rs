@@ -3,8 +3,10 @@ mod claude_paths;
 mod config;
 mod doctor;
 mod flow;
+mod ledger;
 mod persona;
 mod plan;
+mod skills;
 
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -120,7 +122,7 @@ fn load(config_path: Option<PathBuf>) -> Option<Loaded> {
             return None;
         }
     };
-    let current = match plan::current::read(&claude_paths(&home)) {
+    let current = match plan::current::read(&claude_paths(&home), &state_dir(&home)) {
         Ok(current) => current,
         Err(err) => {
             eprintln!("✗ {err}");
@@ -193,7 +195,12 @@ fn run_apply(config_path: Option<PathBuf>, yes: bool) -> ExitCode {
     match apply::write_all(&changes, &backups, std::time::SystemTime::now()) {
         Ok(backup) => {
             for change in &changes {
-                println!("✓ wrote {}", change.path.display());
+                let verb = if change.after.is_some() {
+                    "wrote"
+                } else {
+                    "removed"
+                };
+                println!("✓ {verb} {}", change.path.display());
             }
             println!("  backup: {}", backup.display());
             println!("  undo with: tequio restore");
@@ -255,10 +262,14 @@ fn run_restore(id: Option<String>, list: bool, force: bool) -> ExitCode {
     }
 }
 
-/// Where backups go, following `XDG_STATE_HOME`.
-fn backups_dir(home: &Path) -> PathBuf {
+/// tequio's state directory, following `XDG_STATE_HOME`.
+fn state_dir(home: &Path) -> PathBuf {
     let state = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from);
-    apply::backups_dir(home, state.as_deref())
+    apply::state_dir(home, state.as_deref())
+}
+
+fn backups_dir(home: &Path) -> PathBuf {
+    apply::backups_dir(&state_dir(home))
 }
 
 /// Claude Code's files, following `CLAUDE_CONFIG_DIR` like Claude Code does.

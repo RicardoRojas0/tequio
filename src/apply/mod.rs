@@ -5,6 +5,9 @@
 //! replaces each file atomically (temporary file + rename). If a write fails,
 //! the files already written are put back. `restore` undoes a backup, but
 //! refuses to overwrite a file that changed after tequio wrote it.
+//!
+//! A change can also remove a file. Directories `write_all` had to create are
+//! recorded, so `restore` takes them away again once they are empty.
 
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -17,13 +20,16 @@ use crate::flow::spec::sha256;
 
 const MANIFEST: &str = "manifest.json";
 
-/// One file to write: what it holds now (`None` if it does not exist) and
-/// what it should hold.
+/// One file to change: what it holds now and what it should hold. `None`
+/// means the file does not exist, or should not.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileChange {
     pub path: PathBuf,
     pub before: Option<Vec<u8>>,
-    pub after: Vec<u8>,
+    pub after: Option<Vec<u8>>,
+    /// When the file is removed, remove its directory too if that leaves it
+    /// empty: a skill's own folder, never a shared one.
+    pub prune_parent: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -32,6 +38,9 @@ struct Manifest {
     #[serde(default)]
     restored: bool,
     files: Vec<Entry>,
+    /// Directories that did not exist before, outermost first.
+    #[serde(default)]
+    created_dirs: Vec<PathBuf>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -40,7 +49,8 @@ struct Entry {
     /// The copy of the original in the backup directory; `None` if the file
     /// did not exist, so restoring removes it.
     copy: Option<String>,
-    after_sha256: String,
+    /// `None` if tequio removed the file.
+    after_sha256: Option<String>,
 }
 
 /// A backup as `tequio restore --list` shows it.
@@ -52,14 +62,18 @@ pub struct Backup {
     pub files: Vec<PathBuf>,
 }
 
-/// `$XDG_STATE_HOME/tequio/backups`, or `~/.local/state/tequio/backups`.
-pub fn backups_dir(home: &Path, xdg_state_home: Option<&Path>) -> PathBuf {
+/// tequio's state: `$XDG_STATE_HOME/tequio`, or `~/.local/state/tequio`.
+pub fn state_dir(home: &Path, xdg_state_home: Option<&Path>) -> PathBuf {
     xdg_state_home
         .filter(|dir| !dir.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(|| home.join(".local").join("state"))
         .join("tequio")
-        .join("backups")
+}
+
+/// Where backups go, inside the state directory.
+pub fn backups_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join("backups")
 }
 
 /// Writes every change, or none. Returns the backup directory.
@@ -92,22 +106,25 @@ pub fn write_all(
         files.push(Entry {
             path: change.path.clone(),
             copy,
-            after_sha256: sha256(&change.after),
+            after_sha256: change.after.as_ref().map(sha256),
         });
     }
+    let created_dirs = missing_dirs(changes);
     let manifest = Manifest {
         id,
         restored: false,
         files,
+        created_dirs,
     };
     save_manifest(&dir, &manifest)?;
 
     for (index, change) in changes.iter().enumerate() {
-        if let Err(err) = atomic_write(&change.path, &change.after) {
+        if let Err(err) = apply_one(change) {
             let rollback = changes[..index]
                 .iter()
                 .map(|done| put_back(&done.path, done.before.as_deref()))
                 .find_map(Result::err);
+            remove_empty(&manifest.created_dirs);
             let rollback = match rollback {
                 None => "the files already written were put back".to_string(),
                 Some(failed) => {
@@ -164,7 +181,7 @@ pub fn restore(backups: &Path, id: Option<&str>, force: bool) -> Result<Backup, 
         let mut changed = Vec::new();
         for entry in &manifest.files {
             let current = read_optional(&entry.path)?.map(sha256);
-            if current.as_ref() != Some(&entry.after_sha256) {
+            if current != entry.after_sha256 {
                 changed.push(entry.path.display().to_string());
             }
         }
@@ -186,6 +203,7 @@ pub fn restore(backups: &Path, id: Option<&str>, force: bool) -> Result<Backup, 
         };
         put_back(&entry.path, original.as_deref())?;
     }
+    remove_empty(&manifest.created_dirs);
     manifest.restored = true;
     save_manifest(&backup.dir, &manifest)?;
     Ok(Backup {
@@ -217,6 +235,54 @@ pub fn atomic_write(path: &Path, content: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&temp);
     }
     result
+}
+
+/// Makes the change.
+fn apply_one(change: &FileChange) -> io::Result<()> {
+    match &change.after {
+        Some(content) => atomic_write(&change.path, content),
+        None => {
+            match fs::remove_file(&change.path) {
+                Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+                _ => {}
+            }
+            if change.prune_parent
+                && let Some(parent) = change.path.parent()
+            {
+                let _ = fs::remove_dir(parent);
+            }
+            Ok(())
+        }
+    }
+}
+
+/// The directories writing `changes` will create, outermost first.
+fn missing_dirs(changes: &[FileChange]) -> Vec<PathBuf> {
+    let mut missing = Vec::new();
+    for change in changes.iter().filter(|change| change.after.is_some()) {
+        let mut chain = Vec::new();
+        let mut dir = change.path.parent();
+        while let Some(current) = dir {
+            if current.as_os_str().is_empty() || current.exists() {
+                break;
+            }
+            chain.push(current.to_path_buf());
+            dir = current.parent();
+        }
+        for dir in chain.into_iter().rev() {
+            if !missing.contains(&dir) {
+                missing.push(dir);
+            }
+        }
+    }
+    missing
+}
+
+/// Removes the directories, innermost first, as long as they are empty.
+fn remove_empty(dirs: &[PathBuf]) {
+    for dir in dirs.iter().rev() {
+        let _ = fs::remove_dir(dir);
+    }
 }
 
 /// Writes the original back, or removes the file if it did not exist.
@@ -336,7 +402,8 @@ mod tests {
         FileChange {
             path: path.to_path_buf(),
             before: fs::read(path).ok(),
-            after: after.as_bytes().to_vec(),
+            after: Some(after.as_bytes().to_vec()),
+            prune_parent: false,
         }
     }
 
@@ -365,6 +432,78 @@ mod tests {
         assert!(restored.restored);
         assert_eq!(read(&existing), "mine\n");
         assert!(!created.exists());
+    }
+
+    #[test]
+    fn restore_removes_the_directories_apply_created() {
+        let s = setup();
+        let skill = s.files.join("skills/sdd/SKILL.md");
+
+        write_all(&[change(&skill, "skill")], &s.backups, at(0)).unwrap();
+        assert!(skill.exists());
+        restore(&s.backups, None, false).unwrap();
+
+        assert!(!s.files.join("skills").exists());
+        assert!(s.files.exists());
+    }
+
+    #[test]
+    fn restore_keeps_a_created_directory_the_user_filled() {
+        let s = setup();
+        let skill = s.files.join("skills/sdd/SKILL.md");
+        write_all(&[change(&skill, "skill")], &s.backups, at(0)).unwrap();
+        fs::write(s.files.join("skills/mine.md"), "mine").unwrap();
+
+        restore(&s.backups, None, false).unwrap();
+
+        assert!(!s.files.join("skills/sdd").exists());
+        assert_eq!(read(&s.files.join("skills/mine.md")), "mine");
+    }
+
+    #[test]
+    fn removing_a_file_and_restoring_it() {
+        let s = setup();
+        let skill = s.files.join("skills/sdd/SKILL.md");
+        let other = s.files.join("skills/mine/SKILL.md");
+        fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        fs::write(&skill, "ours").unwrap();
+        fs::write(&other, "mine").unwrap();
+        let removal = FileChange {
+            path: skill.clone(),
+            before: Some(b"ours".to_vec()),
+            after: None,
+            prune_parent: true,
+        };
+
+        write_all(&[removal], &s.backups, at(0)).unwrap();
+        assert!(
+            !s.files.join("skills/sdd").exists(),
+            "the empty folder goes too"
+        );
+        assert_eq!(read(&other), "mine");
+
+        restore(&s.backups, None, false).unwrap();
+        assert_eq!(read(&skill), "ours");
+    }
+
+    #[test]
+    fn restore_refuses_a_removed_file_that_came_back() {
+        let s = setup();
+        let path = s.files.join("a.md");
+        fs::write(&path, "ours").unwrap();
+        let removal = FileChange {
+            path: path.clone(),
+            before: Some(b"ours".to_vec()),
+            after: None,
+            prune_parent: false,
+        };
+        write_all(&[removal], &s.backups, at(0)).unwrap();
+        fs::write(&path, "the user's new file").unwrap();
+
+        assert!(restore(&s.backups, None, false).is_err());
+        assert_eq!(read(&path), "the user's new file");
+        assert!(s.files.is_dir(), "a shared folder stays");
     }
 
     #[test]
@@ -519,12 +658,12 @@ mod tests {
     fn backups_dir_prefers_xdg_state_home() {
         let home = Path::new("/home/u");
         assert_eq!(
-            backups_dir(home, None),
+            backups_dir(&state_dir(home, None)),
             Path::new("/home/u/.local/state/tequio/backups")
         );
         assert_eq!(
-            backups_dir(home, Some(Path::new("/state"))),
-            Path::new("/state/tequio/backups")
+            state_dir(home, Some(Path::new("/state"))),
+            Path::new("/state/tequio")
         );
     }
 }

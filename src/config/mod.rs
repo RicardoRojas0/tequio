@@ -159,6 +159,14 @@ fn validate(config: &Config) -> Vec<String> {
         ));
     }
     check_names("skills.install", &config.skills.install, &mut problems);
+    for name in &config.skills.install {
+        if !name.trim().is_empty() && crate::skills::bundle(name).is_none() {
+            problems.push(format!(
+                "skills.install: \"{name}\" is not bundled in tequio; available: {}",
+                crate::skills::bundle_names().join(", ")
+            ));
+        }
+    }
     check_names(
         "permissions.allow",
         &config.permissions.allow,

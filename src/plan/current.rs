@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 
 use crate::claude_paths::ClaudePaths;
+use crate::ledger::{self, Ledger};
+use crate::skills;
 
 #[derive(Debug, Default)]
 pub struct Current {
@@ -23,9 +25,22 @@ pub struct Current {
     pub claude_md_path: PathBuf,
     /// Its content, or `None` if it does not exist.
     pub claude_md: Option<String>,
+    /// `skills/` in Claude Code's config directory.
+    pub skills_dir: PathBuf,
+    /// The folders in it, by name.
+    pub skill_dirs: Vec<String>,
+    /// The SKILL.md of every skill tequio may touch, `None` if missing.
+    pub skills: BTreeMap<String, Option<String>>,
+    /// What tequio installed, and the file it is kept in.
+    pub ledger_path: PathBuf,
+    pub ledger_raw: Option<Vec<u8>>,
+    pub ledger: Ledger,
+    /// This config directory's entry in the ledger.
+    pub ledger_key: String,
 }
 
-pub fn read(paths: &ClaudePaths) -> Result<Current, String> {
+/// `state_dir` is tequio's own state directory, where the ledger lives.
+pub fn read(paths: &ClaudePaths, state_dir: &Path) -> Result<Current, String> {
     let settings_path = paths.settings();
     let mcp_path = paths.state_file.clone();
 
@@ -53,6 +68,37 @@ pub fn read(paths: &ClaudePaths) -> Result<Current, String> {
         Err(err) => return Err(format!("cannot read {}: {err}", claude_md_path.display())),
     };
 
+    let ledger_path = ledger::path(state_dir);
+    let ledger_raw = read_optional(&ledger_path)?;
+    let ledger = match &ledger_raw {
+        None => Ledger::default(),
+        Some(raw) => Ledger::parse(&String::from_utf8_lossy(raw), &ledger_path)?,
+    };
+    let ledger_key = ledger::key(&paths.config_dir);
+
+    let skills_dir = paths.config_dir.join("skills");
+    let skill_dirs = match fs::read_dir(&skills_dir) {
+        Ok(entries) => entries
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().is_dir())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| !name.starts_with('.'))
+            .collect(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => return Err(format!("cannot read {}: {err}", skills_dir.display())),
+    };
+    let mut skills = BTreeMap::new();
+    let owned = ledger.owned(&ledger_key);
+    let names: Vec<String> = skills::all_skill_names()
+        .map(str::to_string)
+        .chain(owned.skills.into_keys())
+        .collect();
+    for name in names {
+        let path = skills_dir.join(&name).join("SKILL.md");
+        let text = read_optional(&path)?.map(|raw| String::from_utf8_lossy(&raw).into_owned());
+        skills.insert(name, text);
+    }
+
     Ok(Current {
         settings_path,
         allow,
@@ -61,7 +107,22 @@ pub fn read(paths: &ClaudePaths) -> Result<Current, String> {
         mcp,
         claude_md_path,
         claude_md,
+        skills_dir,
+        skill_dirs,
+        skills,
+        ledger_path,
+        ledger_raw,
+        ledger,
+        ledger_key,
     })
+}
+
+fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match fs::read(path) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("cannot read {}: {err}", path.display())),
+    }
 }
 
 /// A missing file reads as an empty object: Claude Code has not written it yet.
@@ -103,7 +164,11 @@ mod tests {
     #[test]
     fn missing_files_read_as_empty() {
         let home = TempDir::new().unwrap();
-        let current = read(&ClaudePaths::resolve(home.path(), None)).unwrap();
+        let current = read(
+            &ClaudePaths::resolve(home.path(), None),
+            &home.path().join("state"),
+        )
+        .unwrap();
         assert!(current.allow.is_empty());
         assert!(current.mcp.is_empty());
     }
@@ -123,7 +188,11 @@ mod tests {
         )
         .unwrap();
 
-        let current = read(&ClaudePaths::resolve(home.path(), None)).unwrap();
+        let current = read(
+            &ClaudePaths::resolve(home.path(), None),
+            &home.path().join("state"),
+        )
+        .unwrap();
 
         assert_eq!(current.allow, ["Read"]);
         assert_eq!(current.deny, ["Bash(rm:*)"]);
@@ -134,7 +203,11 @@ mod tests {
     fn invalid_json_is_an_error() {
         let home = TempDir::new().unwrap();
         fs::write(home.path().join(".claude.json"), "{ nope").unwrap();
-        let err = read(&ClaudePaths::resolve(home.path(), None)).unwrap_err();
+        let err = read(
+            &ClaudePaths::resolve(home.path(), None),
+            &home.path().join("state"),
+        )
+        .unwrap_err();
         assert!(err.contains("invalid JSON"), "{err}");
     }
 
@@ -147,7 +220,11 @@ mod tests {
             r#"{ "permissions": { "allow": [1] } }"#,
         )
         .unwrap();
-        let err = read(&ClaudePaths::resolve(home.path(), None)).unwrap_err();
+        let err = read(
+            &ClaudePaths::resolve(home.path(), None),
+            &home.path().join("state"),
+        )
+        .unwrap_err();
         assert!(err.contains("permissions.allow"), "{err}");
     }
 }

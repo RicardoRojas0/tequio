@@ -1,6 +1,7 @@
 //! Runs the real `tequio apply` and `tequio restore` against a fake HOME.
 #![cfg(unix)]
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -69,6 +70,27 @@ impl Home {
         let mut all = vec!["restore"];
         all.extend_from_slice(args);
         self.command(&all).output().unwrap()
+    }
+
+    /// Every file under `relative`, with its content.
+    fn tree(&self, relative: &str) -> BTreeMap<PathBuf, Vec<u8>> {
+        fn walk(dir: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    files.insert(path.clone(), Vec::new());
+                    walk(&path, files);
+                } else {
+                    files.insert(path.clone(), fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut files = BTreeMap::new();
+        walk(&self.file(relative), &mut files);
+        files
     }
 
     fn backups(&self) -> Vec<PathBuf> {
@@ -225,7 +247,7 @@ fn other_components_are_reported_as_not_applied() {
     );
 
     assert!(succeeded(&output));
-    assert!(stdout(&output).contains("Not applied by this version yet: permissions, skills."));
+    assert!(stdout(&output).contains("Not applied by this version yet: permissions."));
     assert_eq!(
         home.read(".claude/settings.json"),
         r#"{ "permissions": { "allow": ["Read"] } }"#
@@ -264,4 +286,149 @@ fn apply_follows_claude_config_dir_and_xdg_state_home() {
     assert!(home.read("work/CLAUDE.md").contains("tequio:persona"));
     assert!(!home.file(".claude/CLAUDE.md").exists());
     assert!(home.file("state/tequio/backups").is_dir());
+}
+
+const SKILLS_ON: &str = "version = 1\n[skills]\ninstall = [\"sdd\"]\n";
+const SDD: [&str; 3] = ["sdd", "sdd-aprobar", "sdd-cancelar"];
+
+impl Home {
+    /// A skill of the user's own, which tequio must never touch.
+    fn with_own_skill(self) -> Self {
+        self.write(
+            ".claude/skills/mine/SKILL.md",
+            "---\nname: mine\n---\nMine.\n",
+        );
+        self
+    }
+}
+
+#[test]
+fn apply_installs_the_sdd_skills_and_nothing_else() {
+    let home = Home::new().with_own_skill();
+    let mine = home.read(".claude/skills/mine/SKILL.md");
+
+    let output = home.apply(SKILLS_ON);
+
+    assert!(succeeded(&output), "{}", stderr(&output));
+    let text = stdout(&output);
+    for name in SDD {
+        assert!(text.contains(&format!("+ /{name}")), "{text}");
+        let skill = home.read(&format!(".claude/skills/{name}/SKILL.md"));
+        assert!(skill.contains(&format!("name: {name}")), "{skill}");
+    }
+    assert!(
+        text.contains("1 not declared in tequio.toml, left alone"),
+        "{text}"
+    );
+    assert_eq!(home.read(".claude/skills/mine/SKILL.md"), mine);
+    assert!(
+        home.read(".claude/skills/sdd-aprobar/SKILL.md")
+            .contains("disable-model-invocation: true")
+    );
+
+    let again = home.apply(SKILLS_ON);
+    assert!(
+        stdout(&again).contains("Nothing to apply."),
+        "{}",
+        stdout(&again)
+    );
+    assert_eq!(home.backups().len(), 1);
+}
+
+#[test]
+fn apply_then_restore_leaves_skills_and_state_as_they_were() {
+    let home = Home::new().with_own_skill();
+    let skills = home.tree(".claude/skills");
+    let state = home.tree(".local/state/tequio");
+
+    assert!(succeeded(&home.apply(SKILLS_ON)));
+    assert!(home.file(".local/state/tequio/installed.json").exists());
+    let restored = home.restore(&[]);
+
+    assert!(succeeded(&restored), "{}", stderr(&restored));
+    assert_eq!(home.tree(".claude/skills"), skills);
+    let mut after: Vec<_> = home.tree(".local/state/tequio").into_keys().collect();
+    after.retain(|path| !path.starts_with(home.file(".local/state/tequio/backups")));
+    let before: Vec<_> = state.into_keys().collect();
+    assert_eq!(after, before, "no installed.json left behind");
+}
+
+#[test]
+fn restore_removes_a_skills_folder_that_did_not_exist() {
+    let home = Home::new();
+
+    home.apply(SKILLS_ON);
+    assert!(home.file(".claude/skills/sdd").is_dir());
+    home.restore(&[]);
+
+    assert!(!home.file(".claude/skills").exists());
+}
+
+#[test]
+fn a_skill_tequio_did_not_install_stops_the_apply() {
+    let home = Home::new();
+    home.write(".claude/skills/sdd/SKILL.md", "my own sdd\n");
+    let before = home.tree(".claude/skills");
+
+    let output = home.apply(SKILLS_ON);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout(&output).contains("✗ /sdd: skills/sdd exists and tequio did not install it"));
+    assert_eq!(home.tree(".claude/skills"), before);
+    assert!(home.backups().is_empty());
+}
+
+#[test]
+fn an_installed_skill_edited_by_the_user_stops_the_apply() {
+    let home = Home::new();
+    home.apply(SKILLS_ON);
+    home.write(".claude/skills/sdd/SKILL.md", "edited\n");
+
+    let output = home.apply(PERSONA_ON);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout(&output).contains("✗ /sdd: skills/sdd was edited after tequio installed it"));
+    assert_eq!(home.read(".claude/skills/sdd/SKILL.md"), "edited\n");
+}
+
+#[test]
+fn dropping_the_bundle_removes_only_tequios_skills() {
+    let home = Home::new().with_own_skill();
+    home.apply(SKILLS_ON);
+
+    let output = home.apply(PERSONA_OFF);
+
+    assert!(succeeded(&output), "{}", stderr(&output));
+    for name in SDD {
+        assert!(stdout(&output).contains(&format!("- /{name}")));
+        assert!(
+            !home.file(&format!(".claude/skills/{name}")).exists(),
+            "{name}"
+        );
+    }
+    assert!(home.file(".claude/skills/mine/SKILL.md").exists());
+
+    assert!(succeeded(&home.restore(&[])));
+    for name in SDD {
+        assert!(
+            home.file(&format!(".claude/skills/{name}/SKILL.md"))
+                .exists(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn an_unknown_bundle_is_a_config_error() {
+    let home = Home::new();
+
+    let output = home.apply("version = 1\n[skills]\ninstall = [\"nope\"]\n");
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output)
+            .contains("skills.install: \"nope\" is not bundled in tequio; available: sdd"),
+        "{}",
+        stderr(&output)
+    );
 }

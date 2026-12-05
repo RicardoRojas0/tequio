@@ -14,6 +14,7 @@ use serde_json::Value;
 use crate::apply::FileChange;
 use crate::config::{Config, McpServer, Transport};
 use crate::persona::{self, Outcome};
+use crate::skills;
 use current::Current;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,10 +25,12 @@ pub enum Action {
     /// Present, and tequio put it there, but it is no longer declared.
     Remove,
     Keep,
+    /// tequio will not touch it; the reason says why. Stops `apply`.
+    Conflict(String),
 }
 
 /// The components `tequio apply` writes in this version.
-const APPLIED: [&str; 1] = ["persona"];
+const APPLIED: [&str; 2] = ["persona", "skills"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
@@ -94,11 +97,8 @@ pub fn build(config: &Config, current: &Current) -> Plan {
     if let Some(section) = persona_section(config, current) {
         sections.push(section);
     }
-    if !config.skills.install.is_empty() {
-        sections.push(Section::Pending {
-            name: "skills",
-            declared: config.skills.install.join(", "),
-        });
+    if let Some(section) = skills_section(config, current) {
+        sections.push(section);
     }
     if config.flow.enforce {
         sections.push(Section::Pending {
@@ -120,10 +120,84 @@ pub fn file_changes(config: &Config, current: &Current) -> Vec<FileChange> {
         changes.push(FileChange {
             path: current.claude_md_path.clone(),
             before: current.claude_md.clone().map(String::into_bytes),
-            after: content.into_bytes(),
+            after: Some(content.into_bytes()),
+            prune_parent: false,
+        });
+    }
+    let skills = skills_plan(config, current);
+    for step in &skills.steps {
+        if matches!(
+            step.outcome,
+            skills::Outcome::Add | skills::Outcome::Change | skills::Outcome::Remove
+        ) {
+            changes.push(FileChange {
+                path: skill_file(current, &step.skill),
+                before: current
+                    .skills
+                    .get(&step.skill)
+                    .cloned()
+                    .flatten()
+                    .map(String::into_bytes),
+                after: step.after.map(|text| text.as_bytes().to_vec()),
+                prune_parent: true,
+            });
+        }
+    }
+    if skills.owned != current.ledger.owned(&current.ledger_key) {
+        let ledger = current.ledger.with(&current.ledger_key, skills.owned);
+        changes.push(FileChange {
+            path: current.ledger_path.clone(),
+            before: current.ledger_raw.clone(),
+            after: Some(ledger.to_bytes()),
+            prune_parent: false,
         });
     }
     changes
+}
+
+fn skills_plan(config: &Config, current: &Current) -> skills::Plan {
+    skills::plan(
+        &config.skills.install,
+        &current.skills,
+        &current.ledger.owned(&current.ledger_key),
+    )
+}
+
+fn skill_file(current: &Current, skill: &str) -> PathBuf {
+    current.skills_dir.join(skill).join("SKILL.md")
+}
+
+fn skills_section(config: &Config, current: &Current) -> Option<Section> {
+    let plan = skills_plan(config, current);
+    if plan.steps.is_empty() {
+        return None;
+    }
+    let items = plan
+        .steps
+        .iter()
+        .map(|step| Item {
+            action: match &step.outcome {
+                skills::Outcome::Add => Action::Add,
+                skills::Outcome::Change => Action::Change(vec!["text"]),
+                skills::Outcome::Keep => Action::Keep,
+                skills::Outcome::Remove => Action::Remove,
+                skills::Outcome::Conflict(reason) => Action::Conflict(reason.clone()),
+            },
+            label: format!("/{}", step.skill),
+            note: None,
+        })
+        .collect();
+    let left_alone = current
+        .skill_dirs
+        .iter()
+        .filter(|dir| !plan.steps.iter().any(|step| &step.skill == *dir))
+        .count();
+    Some(Section::Compared {
+        name: "skills",
+        target: current.skills_dir.clone(),
+        items,
+        left_alone,
+    })
 }
 
 fn persona_section(config: &Config, current: &Current) -> Option<Section> {
@@ -363,6 +437,7 @@ impl Plan {
                         Action::Change(_) => counts.change += 1,
                         Action::Remove => counts.remove += 1,
                         Action::Keep => counts.keep += 1,
+                        Action::Conflict(_) => {}
                     }
                 }
             }
@@ -387,9 +462,13 @@ impl Plan {
     }
 
     pub fn is_blocked(&self) -> bool {
-        self.sections
-            .iter()
-            .any(|section| matches!(section, Section::Blocked { .. }))
+        self.sections.iter().any(|section| match section {
+            Section::Blocked { .. } => true,
+            Section::Compared { items, .. } => items
+                .iter()
+                .any(|item| matches!(item.action, Action::Conflict(_))),
+            Section::Pending { .. } => false,
+        })
     }
 }
 
@@ -412,6 +491,7 @@ impl fmt::Display for Plan {
                             }
                             Action::Remove => ("-", String::new()),
                             Action::Keep => ("=", String::new()),
+                            Action::Conflict(reason) => ("✗", format!(": {reason}")),
                         };
                         write!(f, "  {sign} {}{detail}", item.label)?;
                         if let Some(note) = &item.note {
@@ -470,6 +550,13 @@ mod tests {
             mcp: mcp.as_object().unwrap().clone().into_iter().collect(),
             claude_md_path: "/home/u/.claude/CLAUDE.md".into(),
             claude_md: None,
+            skills_dir: "/home/u/.claude/skills".into(),
+            skills: skills::all_skill_names()
+                .map(|name| (name.to_string(), None))
+                .collect(),
+            ledger_path: "/home/u/.local/state/tequio/installed.json".into(),
+            ledger_key: "/home/u/.claude".into(),
+            ..Current::default()
         }
     }
 
@@ -639,23 +726,74 @@ mod tests {
     #[test]
     fn components_not_managed_yet_are_listed_as_pending() {
         let plan = build(
-            &config("version = 1\n[skills]\ninstall = [\"sdd\"]\n[flow]\nenforce = true"),
+            &config("version = 1\n[flow]\nenforce = true"),
             &current(&[], &[], json!({})),
         );
         assert_eq!(
             plan.sections,
+            [Section::Pending {
+                name: "flow",
+                declared: "enforce".into()
+            }]
+        );
+        assert_eq!(plan.not_applied(), ["flow"]);
+    }
+
+    #[test]
+    fn the_sdd_bundle_plans_three_skills_and_records_them() {
+        let config = config("version = 1\n[skills]\ninstall = [\"sdd\"]");
+        let current = current(&[], &[], json!({}));
+
+        let plan = build(&config, &current);
+
+        assert_eq!(
+            actions(&plan, "skills"),
             [
-                Section::Pending {
-                    name: "skills",
-                    declared: "sdd".into()
-                },
-                Section::Pending {
-                    name: "flow",
-                    declared: "enforce".into()
-                },
+                ("/sdd".to_string(), Action::Add),
+                ("/sdd-aprobar".to_string(), Action::Add),
+                ("/sdd-cancelar".to_string(), Action::Add),
             ]
         );
-        assert_eq!(plan.not_applied(), ["skills", "flow"]);
+        assert!(plan.not_applied().is_empty());
+        let changes = file_changes(&config, &current);
+        let paths: Vec<_> = changes.iter().map(|change| change.path.clone()).collect();
+        assert_eq!(
+            paths,
+            [
+                PathBuf::from("/home/u/.claude/skills/sdd/SKILL.md"),
+                PathBuf::from("/home/u/.claude/skills/sdd-aprobar/SKILL.md"),
+                PathBuf::from("/home/u/.claude/skills/sdd-cancelar/SKILL.md"),
+                PathBuf::from("/home/u/.local/state/tequio/installed.json"),
+            ]
+        );
+        let ledger = String::from_utf8(changes[3].after.clone().unwrap()).unwrap();
+        assert!(ledger.contains("\"/home/u/.claude\""), "{ledger}");
+        assert!(ledger.contains("\"sdd-aprobar\""), "{ledger}");
+    }
+
+    #[test]
+    fn a_skill_conflict_blocks_the_plan() {
+        let mut current = current(&[], &[], json!({}));
+        current
+            .skills
+            .insert("sdd".into(), Some("the user's own sdd".into()));
+        current.skill_dirs = vec!["sdd".into(), "mine".into()];
+
+        let plan = build(
+            &config("version = 1\n[skills]\ninstall = [\"sdd\"]"),
+            &current,
+        );
+
+        assert!(plan.is_blocked());
+        let text = plan.to_string();
+        assert!(
+            text.contains("  ✗ /sdd: skills/sdd exists and tequio did not install it"),
+            "{text}"
+        );
+        assert!(
+            text.contains("1 not declared in tequio.toml, left alone"),
+            "{text}"
+        );
     }
 
     fn with_claude_md(text: Option<&str>) -> Current {
@@ -682,7 +820,9 @@ mod tests {
         assert_eq!(changes[0].path, Path::new("/home/u/.claude/CLAUDE.md"));
         assert_eq!(changes[0].before.as_deref(), Some("## Rules\n".as_bytes()));
 
-        let after = with_claude_md(Some(std::str::from_utf8(&changes[0].after).unwrap()));
+        let after = with_claude_md(Some(
+            std::str::from_utf8(changes[0].after.as_deref().unwrap()).unwrap(),
+        ));
         assert_eq!(
             actions(&build(&config, &after), "persona"),
             [("tequio persona block".to_string(), Action::Keep)]
@@ -693,7 +833,7 @@ mod tests {
     #[test]
     fn disabling_the_persona_removes_its_block() {
         let added = file_changes(&config(PERSONA_ON), &with_claude_md(None));
-        let text = String::from_utf8(added[0].after.clone()).unwrap();
+        let text = String::from_utf8(added[0].after.clone().unwrap()).unwrap();
         let current = with_claude_md(Some(&text));
 
         let plan = build(&config("version = 1"), &current);
