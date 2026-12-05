@@ -1,0 +1,17 @@
+{
+  "session_id": "a26efd0f-4e49-4eec-ad53-424614ff79f5",
+  "transcript_path": "/home/user/.claude/projects/-home-user-project/a26efd0f-4e49-4eec-ad53-424614ff79f5.jsonl",
+  "cwd": "__CWD__",
+  "prompt_id": "8fd0b70f-4223-40c0-8c24-901a29dffb28",
+  "permission_mode": "acceptEdits",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "printf hi > hello.txt && cat hello.txt && echo && ls -la",
+    "description": "Write hi into hello.txt and list the directory"
+  },
+  "tool_use_id": "toolu_0166Kvat5v3ZL9zJZ3fSzn26"
+}

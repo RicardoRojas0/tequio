@@ -17,7 +17,7 @@ use super::engine::{self, EditTarget, Reply, ToolCall, Verification};
 use super::state::State;
 
 const SPEC_FILE: &str = "SPEC.md";
-const STATE_DIR: &str = ".tequio";
+const STATE_DIR: &str = engine::STATE_DIR;
 const STATE_FILE: &str = "state.json";
 // The hooks docs do not document the Skill and NotebookEdit inputs; `skill` and
 // `notebook_path` were observed in Claude Code 2.1.337 (see tests/fixtures/hook/).
@@ -134,6 +134,13 @@ fn classify(project: &Path, cwd: &Path, tool_name: Option<&str>, tool_input: &Va
         Some(name) if EDIT_TOOLS.contains(&name) => {
             ToolCall::Edit(edit_target(project, cwd, tool_input))
         }
+        Some("Bash") => ToolCall::Bash(
+            tool_input
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        ),
         Some("Skill") => match tool_input.get("skill").and_then(Value::as_str) {
             Some(skill) => ToolCall::Skill(skill.to_string()),
             None => ToolCall::Other,

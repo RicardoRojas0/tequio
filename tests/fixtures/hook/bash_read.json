@@ -1,0 +1,17 @@
+{
+  "session_id": "50f8eefd-5a2b-4978-9898-9dee2d411472",
+  "transcript_path": "/home/user/.claude/projects/-home-user-project/50f8eefd-5a2b-4978-9898-9dee2d411472.jsonl",
+  "cwd": "__CWD__",
+  "prompt_id": "f6f9070d-7a8e-4919-984f-2b5269a9bb78",
+  "permission_mode": "acceptEdits",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "ls -la __CWD__/",
+    "description": "List project directory contents"
+  },
+  "tool_use_id": "toolu_01MfW9f55W8iyowtsLeWgfxi"
+}

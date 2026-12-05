@@ -2,6 +2,7 @@
 //!
 //! Pure: callers read SPEC.md, run the verify command and store the state.
 
+use super::bash;
 use super::spec;
 use super::state::State;
 
@@ -13,6 +14,8 @@ pub const APPROVE: &str = "sdd-aprobar";
 pub const CANCEL: &str = "sdd-cancelar";
 
 const MAX_OUTPUT_CHARS: usize = 4000;
+/// Where the flow keeps its state, relative to the project root.
+pub const STATE_DIR: &str = ".tequio";
 
 const SPECIFYING_CONTEXT: &str = "tequio flow: phase SPECIFYING. Only SPEC.md may be edited. \
 Write the spec with a ```verify block holding the command that checks the work, \
@@ -30,7 +33,9 @@ pub enum ToolCall {
     Edit(EditTarget),
     /// The model invoking a skill, by name.
     Skill(String),
-    /// Anything else: Read, Bash, ...
+    /// A Bash command.
+    Bash(String),
+    /// Anything else: Read, Grep, ...
     Other,
 }
 
@@ -100,6 +105,21 @@ pub fn on_tool(state: &State, call: &ToolCall, spec: Option<&str>) -> Step {
         (_, ToolCall::Edit(EditTarget::FlowState)) => Reply::Block(
             "tequio: the flow state in .tequio/ is managed by tequio and cannot be edited.".into(),
         ),
+        (State::Specifying, ToolCall::Bash(command)) if !bash::is_read_only(command) => {
+            Reply::Block(
+                "tequio: phase SPECIFYING, Bash may only run read-only commands (ls, cat, grep, \
+                 rg, find, git log/diff/status...) without redirections or $ expansions. Use \
+                 Read, Grep or Glob instead, or ask the user to approve SPEC.md with /sdd-aprobar."
+                    .into(),
+            )
+        }
+        (State::Building { .. }, ToolCall::Bash(command)) if command.contains(STATE_DIR) => {
+            Reply::Block(
+                "tequio: the flow state in .tequio/ is managed by tequio; Bash cannot touch it \
+                 while the flow runs."
+                    .into(),
+            )
+        }
         (State::Specifying, ToolCall::Edit(EditTarget::Spec)) => Reply::Allow,
         (State::Specifying, ToolCall::Edit(_)) => Reply::Block(
             "tequio: phase SPECIFYING, only SPEC.md may be edited until the user approves it \
@@ -387,6 +407,38 @@ mod tests {
                 assert_eq!(step.next, state);
             }
         }
+    }
+
+    #[test]
+    fn specifying_allows_read_only_bash_only() {
+        let read = on_tool(
+            &State::Specifying,
+            &ToolCall::Bash("git log -5".into()),
+            None,
+        );
+        assert_eq!(read.reply, Reply::Allow);
+
+        let write = on_tool(
+            &State::Specifying,
+            &ToolCall::Bash("printf hi > a".into()),
+            None,
+        );
+        assert!(is_block(&write.reply));
+        assert_eq!(write.next, State::Specifying);
+    }
+
+    #[test]
+    fn building_and_idle_allow_any_bash() {
+        let command = ToolCall::Bash("cargo build && rm -rf target".into());
+        for state in [State::Idle, building()] {
+            assert_eq!(on_tool(&state, &command, Some(SPEC)).reply, Reply::Allow);
+        }
+    }
+
+    #[test]
+    fn building_blocks_bash_on_the_flow_state() {
+        let command = ToolCall::Bash("rm -rf .tequio".into());
+        assert!(is_block(&on_tool(&building(), &command, Some(SPEC)).reply));
     }
 
     #[test]

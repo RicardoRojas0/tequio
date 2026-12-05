@@ -192,6 +192,17 @@ fn specifying_blocks_notebook_edits() {
 }
 
 #[test]
+fn specifying_allows_only_read_only_bash() {
+    let project = Project::new();
+    project.hook("user-prompt-expansion", "prompt_sdd");
+
+    assert!(!project.hook("pre-tool-use", "bash_read").is_blocked());
+    let write = project.hook("pre-tool-use", "bash_write");
+    assert!(write.is_blocked());
+    assert!(write.reason().contains("read-only commands"));
+}
+
+#[test]
 fn approval_needs_a_verify_block() {
     let project = Project::new();
     project.hook("user-prompt-expansion", "prompt_sdd");
