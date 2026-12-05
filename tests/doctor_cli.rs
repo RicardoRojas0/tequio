@@ -1,4 +1,4 @@
-//! Runs the real `config-layer doctor` binary against a fake HOME and PATH.
+//! Runs the real `tequio doctor` binary against a fake HOME and PATH.
 #![cfg(unix)]
 
 use std::fs;
@@ -8,7 +8,7 @@ use std::process::{Command, Output};
 use tempfile::TempDir;
 
 fn doctor(home: &TempDir, bin: &TempDir) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_config-layer"))
+    Command::new(env!("CARGO_BIN_EXE_tequio"))
         .arg("doctor")
         .env_clear()
         .env("HOME", home.path())
