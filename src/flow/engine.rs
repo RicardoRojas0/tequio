@@ -9,9 +9,9 @@ use super::state::{Snapshot, State};
 /// Starts the flow: the user types `/sdd`.
 pub const START: &str = "sdd";
 /// Approves SPEC.md: only the user may run it.
-pub const APPROVE: &str = "sdd-aprobar";
+pub const APPROVE: &str = "sdd-approve";
 /// Leaves the flow: only the user may run it.
-pub const CANCEL: &str = "sdd-cancelar";
+pub const CANCEL: &str = "sdd-cancel";
 /// Where the flow keeps its state, relative to the project root.
 pub const STATE_DIR: &str = ".tequio";
 
@@ -20,7 +20,7 @@ const MAX_LISTED_FILES: usize = 10;
 
 const SPECIFYING_CONTEXT: &str = "tequio flow: phase SPECIFYING. Only SPEC.md may be edited. \
 Write the spec with a ```verify block holding the command that checks the work, \
-then ask the user to approve it with /sdd-aprobar.";
+then ask the user to approve it with /sdd-approve.";
 
 const NO_DETECTION_CONTEXT: &str = " Change detection is off: the project is not a git repository.";
 
@@ -128,7 +128,7 @@ pub fn on_tool(state: &State, call: &ToolCall, workspace: &impl Workspace) -> St
                 "tequio: phase SPECIFYING, Bash may only run read-only programs (ls, cat, grep, \
                  rg, find, git log/diff/status...), with no redirection to a file, no $ \
                  expansion and no subshell; 2>/dev/null and 2>&1 are fine. Use Read, Grep or \
-                 Glob instead, or ask the user to approve SPEC.md with /sdd-aprobar."
+                 Glob instead, or ask the user to approve SPEC.md with /sdd-approve."
                     .into(),
             )
         }
@@ -142,7 +142,7 @@ pub fn on_tool(state: &State, call: &ToolCall, workspace: &impl Workspace) -> St
         (State::Specifying { .. }, ToolCall::Edit(EditTarget::Spec)) => Reply::Allow,
         (State::Specifying { .. }, ToolCall::Edit(_)) => Reply::Block(
             "tequio: phase SPECIFYING, only SPEC.md may be edited until the user approves it \
-             with /sdd-aprobar."
+             with /sdd-approve."
                 .into(),
         ),
         _ => Reply::Allow,
@@ -170,13 +170,13 @@ pub fn on_stop(state: &State, continued: bool, workspace: &impl Workspace) -> St
             stay(&state, Reply::Block(reason))
         }
         // Blocks once so the model reports it: the rules of this phase may not
-        // let it revert the files, and /sdd-aprobar stays closed anyway.
+        // let it revert the files, and /sdd-approve stays closed anyway.
         State::Specifying { baseline } => match changed_since(baseline, workspace) {
             Some(files) if !continued => {
                 let reason = format!(
                     "tequio: phase SPECIFYING, but files other than SPEC.md changed: {files}. \
                      If you changed them, revert them. Otherwise tell the user: they can revert \
-                     them or run /sdd again to accept them. /sdd-aprobar stays blocked until then."
+                     them or run /sdd again to accept them. /sdd-approve stays blocked until then."
                 );
                 stay(&state, Reply::Block(reason))
             }
@@ -447,7 +447,7 @@ mod tests {
     fn cancel_returns_to_idle_from_any_phase() {
         for state in [State::Idle, specifying(), building()] {
             assert_eq!(
-                on_user_command(&state, "sdd-cancelar", &ws(None)).next,
+                on_user_command(&state, "sdd-cancel", &ws(None)).next,
                 State::Idle
             );
         }
@@ -465,35 +465,35 @@ mod tests {
             on_user_command(&State::Idle, "tequio:sdd", &ws(None)).next,
             specifying()
         );
-        assert!(!is_command("sdd-aprobar", START));
+        assert!(!is_command("sdd-approve", START));
     }
 
     // Approving
 
     #[test]
     fn approving_a_spec_with_verify_starts_building() {
-        let step = on_user_command(&specifying(), "sdd-aprobar", &ws(Some(SPEC)));
+        let step = on_user_command(&specifying(), "sdd-approve", &ws(Some(SPEC)));
         assert_eq!(step.next, building());
         assert!(!is_block(&step.reply));
     }
 
     #[test]
     fn approving_without_spec_is_blocked() {
-        let step = on_user_command(&specifying(), "sdd-aprobar", &ws(None));
+        let step = on_user_command(&specifying(), "sdd-approve", &ws(None));
         assert_eq!(step.next, specifying());
         assert!(is_block(&step.reply));
     }
 
     #[test]
     fn approving_a_spec_without_verify_is_blocked() {
-        let step = on_user_command(&specifying(), "sdd-aprobar", &ws(Some("# Spec\n")));
+        let step = on_user_command(&specifying(), "sdd-approve", &ws(Some("# Spec\n")));
         assert_eq!(step.next, specifying());
         assert!(is_block(&step.reply));
     }
 
     #[test]
     fn approving_outside_the_flow_is_blocked() {
-        let step = on_user_command(&State::Idle, "sdd-aprobar", &ws(Some(SPEC)));
+        let step = on_user_command(&State::Idle, "sdd-approve", &ws(Some(SPEC)));
         assert_eq!(step.next, State::Idle);
         assert!(is_block(&step.reply));
     }
@@ -501,7 +501,7 @@ mod tests {
     #[test]
     fn approving_again_while_building_takes_the_new_spec() {
         let new_spec = "```verify\ncargo test --all\n```";
-        let step = on_user_command(&building(), "sdd-aprobar", &ws(Some(new_spec)));
+        let step = on_user_command(&building(), "sdd-approve", &ws(Some(new_spec)));
         assert_eq!(
             step.next,
             State::Building {
@@ -514,7 +514,7 @@ mod tests {
     #[test]
     fn approving_after_other_files_changed_is_blocked() {
         let workspace = ws(Some(SPEC)).changed("src/main.rs", "new");
-        let step = on_user_command(&specifying(), "sdd-aprobar", &workspace);
+        let step = on_user_command(&specifying(), "sdd-approve", &workspace);
         assert_eq!(step.next, specifying());
         let Reply::Block(reason) = step.reply else {
             panic!("expected a block");
@@ -525,7 +525,7 @@ mod tests {
     #[test]
     fn approving_outside_git_skips_detection() {
         let state = State::Specifying { baseline: None };
-        let step = on_user_command(&state, "sdd-aprobar", &ws(Some(SPEC)).outside_git());
+        let step = on_user_command(&state, "sdd-approve", &ws(Some(SPEC)).outside_git());
         assert_eq!(step.next, building());
     }
 
@@ -585,7 +585,7 @@ mod tests {
     #[test]
     fn the_model_cannot_approve_or_cancel() {
         for state in [State::Idle, specifying(), building()] {
-            for skill in ["sdd-aprobar", "sdd-cancelar", "tequio:sdd-aprobar"] {
+            for skill in ["sdd-approve", "sdd-cancel", "tequio:sdd-approve"] {
                 let step = on_tool(&state, &ToolCall::Skill(skill.into()), &ws(Some(SPEC)));
                 assert!(is_block(&step.reply), "{state:?} {skill}");
                 assert_eq!(step.next, state);

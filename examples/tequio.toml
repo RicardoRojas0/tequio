@@ -43,6 +43,6 @@ args = ["-y", "@upstash/context7-mcp"]
 url = "https://mcp.example.com/mcp"
 
 # Install the hooks that enforce the SDD flow: no code edits before
-# /sdd-aprobar, and no finishing until the spec's verify command passes.
+# /sdd-approve, and no finishing until the spec's verify command passes.
 [flow]
 enforce = true

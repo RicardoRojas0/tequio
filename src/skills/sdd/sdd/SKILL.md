@@ -13,6 +13,6 @@ Task: $ARGUMENTS
    - **Scope**: what changes, and what explicitly does not.
    - **Acceptance criteria**: a numbered list; each one checkable.
    - A fenced block tagged `verify` holding one shell command that exits 0 only when the criteria hold, for example the test command.
-3. Give the user a short summary and ask them to approve it with /sdd-aprobar or cancel with /sdd-cancelar.
+3. Give the user a short summary and ask them to approve it with /sdd-approve or cancel with /sdd-cancel.
 
-Do not start building until the user runs /sdd-aprobar.
+Do not start building until the user runs /sdd-approve.

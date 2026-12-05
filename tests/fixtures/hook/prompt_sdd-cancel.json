@@ -6,8 +6,8 @@
   "permission_mode": "acceptEdits",
   "hook_event_name": "UserPromptExpansion",
   "expansion_type": "slash_command",
-  "command_name": "sdd-cancelar",
+  "command_name": "sdd-cancel",
   "command_args": "",
   "command_source": "projectSettings",
-  "prompt": "/sdd-cancelar"
+  "prompt": "/sdd-cancel"
 }

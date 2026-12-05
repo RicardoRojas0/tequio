@@ -111,8 +111,8 @@ fn plans_the_example_against_an_existing_setup() {
         "+ tequio persona block",
         "skills → ",
         "+ /sdd",
-        "+ /sdd-aprobar",
-        "+ /sdd-cancelar",
+        "+ /sdd-approve",
+        "+ /sdd-cancel",
         "flow → not managed by this version yet (enforce)",
         "7 to add, 1 to change, 0 to remove, 1 unchanged.",
     ] {

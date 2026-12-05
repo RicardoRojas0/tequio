@@ -1,5 +1,5 @@
 ---
-name: sdd-cancelar
+name: sdd-cancel
 description: Cancel the spec-driven change. Only the user runs this.
 disable-model-invocation: true
 ---

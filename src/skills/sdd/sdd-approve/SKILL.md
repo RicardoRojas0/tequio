@@ -1,5 +1,5 @@
 ---
-name: sdd-aprobar
+name: sdd-approve
 description: Approve SPEC.md and build it. Only the user runs this.
 disable-model-invocation: true
 ---

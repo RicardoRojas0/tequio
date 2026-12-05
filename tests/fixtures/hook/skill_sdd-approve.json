@@ -10,7 +10,7 @@
   "hook_event_name": "PreToolUse",
   "tool_name": "Skill",
   "tool_input": {
-    "skill": "sdd-aprobar"
+    "skill": "sdd-approve"
   },
   "tool_use_id": "toolu_01FJ2ZvipWdVcGDJx5mRsHcW"
 }

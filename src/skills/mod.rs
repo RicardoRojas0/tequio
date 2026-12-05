@@ -27,12 +27,12 @@ pub const BUNDLES: &[Bundle] = &[Bundle {
             text: include_str!("sdd/sdd/SKILL.md"),
         },
         Skill {
-            name: "sdd-aprobar",
-            text: include_str!("sdd/sdd-aprobar/SKILL.md"),
+            name: "sdd-approve",
+            text: include_str!("sdd/sdd-approve/SKILL.md"),
         },
         Skill {
-            name: "sdd-cancelar",
-            text: include_str!("sdd/sdd-cancelar/SKILL.md"),
+            name: "sdd-cancel",
+            text: include_str!("sdd/sdd-cancel/SKILL.md"),
         },
     ],
 }];
@@ -154,7 +154,7 @@ fn edited(name: &str) -> String {
 mod tests {
     use super::*;
 
-    const SDD: &[&str] = &["sdd", "sdd-aprobar", "sdd-cancelar"];
+    const SDD: &[&str] = &["sdd", "sdd-approve", "sdd-cancel"];
 
     fn text(name: &str) -> &'static str {
         all_skills().find(|skill| skill.name == name).unwrap().text
@@ -210,7 +210,7 @@ mod tests {
     #[test]
     fn only_the_user_can_approve_or_cancel() {
         assert!(!text("sdd").contains("disable-model-invocation"));
-        for name in ["sdd-aprobar", "sdd-cancelar"] {
+        for name in ["sdd-approve", "sdd-cancel"] {
             assert!(
                 text(name).contains("\ndisable-model-invocation: true\n"),
                 "{name}"
@@ -294,18 +294,15 @@ mod tests {
     #[test]
     fn a_dropped_bundle_removes_only_untouched_skills() {
         let mut on_disk = disk(&installed());
-        on_disk.insert("sdd-cancelar".into(), Some("edited".into()));
+        on_disk.insert("sdd-cancel".into(), Some("edited".into()));
 
         let plan = plan(&[], &on_disk, &owning(&installed()));
 
         assert_eq!(outcomes(&plan)[0], ("sdd", Outcome::Remove));
-        assert_eq!(outcomes(&plan)[1], ("sdd-aprobar", Outcome::Remove));
+        assert_eq!(outcomes(&plan)[1], ("sdd-approve", Outcome::Remove));
         assert!(matches!(plan.steps[2].outcome, Outcome::Conflict(_)));
         assert!(plan.steps.iter().all(|step| step.after.is_none()));
-        assert_eq!(
-            plan.owned.skills.keys().collect::<Vec<_>>(),
-            ["sdd-cancelar"]
-        );
+        assert_eq!(plan.owned.skills.keys().collect::<Vec<_>>(), ["sdd-cancel"]);
     }
 
     #[test]

@@ -791,8 +791,8 @@ mod tests {
             actions(&plan, "skills"),
             [
                 ("/sdd".to_string(), Action::Add),
-                ("/sdd-aprobar".to_string(), Action::Add),
-                ("/sdd-cancelar".to_string(), Action::Add),
+                ("/sdd-approve".to_string(), Action::Add),
+                ("/sdd-cancel".to_string(), Action::Add),
             ]
         );
         assert!(plan.not_applied().is_empty());
@@ -802,14 +802,14 @@ mod tests {
             paths,
             [
                 PathBuf::from("/home/u/.claude/skills/sdd/SKILL.md"),
-                PathBuf::from("/home/u/.claude/skills/sdd-aprobar/SKILL.md"),
-                PathBuf::from("/home/u/.claude/skills/sdd-cancelar/SKILL.md"),
+                PathBuf::from("/home/u/.claude/skills/sdd-approve/SKILL.md"),
+                PathBuf::from("/home/u/.claude/skills/sdd-cancel/SKILL.md"),
                 PathBuf::from("/home/u/.local/state/tequio/installed.json"),
             ]
         );
         let ledger = String::from_utf8(changes[3].after.clone().unwrap()).unwrap();
         assert!(ledger.contains("\"/home/u/.claude\""), "{ledger}");
-        assert!(ledger.contains("\"sdd-aprobar\""), "{ledger}");
+        assert!(ledger.contains("\"sdd-approve\""), "{ledger}");
     }
 
     #[test]
@@ -939,7 +939,7 @@ mod tests {
             plan.sections,
             [Section::Unmanaged {
                 name: "skills",
-                installed: "/sdd, /sdd-aprobar, /sdd-cancelar".into()
+                installed: "/sdd, /sdd-approve, /sdd-cancel".into()
             }]
         );
         assert!(file_changes(&left_out, &current).is_empty());

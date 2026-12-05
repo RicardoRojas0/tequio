@@ -407,9 +407,9 @@ mod tests {
             project.path(),
             project.path(),
             Some("Skill"),
-            &json!({ "skill": "sdd-aprobar" }),
+            &json!({ "skill": "sdd-approve" }),
         );
-        assert_eq!(call, ToolCall::Skill("sdd-aprobar".into()));
+        assert_eq!(call, ToolCall::Skill("sdd-approve".into()));
     }
 
     #[test]

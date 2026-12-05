@@ -155,7 +155,7 @@ fn approved_project() -> Project {
     let project = Project::new();
     project.hook("user-prompt-expansion", "prompt_sdd");
     project.write("SPEC.md", VERIFY_NEEDS_DONE_FILE);
-    let reply = project.hook("user-prompt-expansion", "prompt_sdd-aprobar");
+    let reply = project.hook("user-prompt-expansion", "prompt_sdd-approve");
     assert!(!reply.is_blocked());
     assert_eq!(project.phase(), "building");
     project
@@ -177,12 +177,12 @@ fn full_flow_from_spec_to_passing_verification() {
     let spec_edit = project.hook("pre-tool-use", "write_spec");
     assert!(!spec_edit.is_blocked());
 
-    let early_approval = project.hook("user-prompt-expansion", "prompt_sdd-aprobar");
+    let early_approval = project.hook("user-prompt-expansion", "prompt_sdd-approve");
     assert!(early_approval.is_blocked());
     assert!(early_approval.reason().contains("SPEC.md not found"));
 
     project.write("SPEC.md", VERIFY_NEEDS_DONE_FILE);
-    let approval = project.hook("user-prompt-expansion", "prompt_sdd-aprobar");
+    let approval = project.hook("user-prompt-expansion", "prompt_sdd-approve");
     assert!(!approval.is_blocked());
     assert!(approval.context().contains("BUILDING"));
     assert_eq!(project.phase(), "building");
@@ -231,7 +231,7 @@ fn approval_needs_a_verify_block() {
     project.hook("user-prompt-expansion", "prompt_sdd");
     project.write("SPEC.md", "# Spec without verify\n");
 
-    let reply = project.hook("user-prompt-expansion", "prompt_sdd-aprobar");
+    let reply = project.hook("user-prompt-expansion", "prompt_sdd-approve");
 
     assert!(reply.is_blocked());
     assert!(reply.reason().contains("```verify"));
@@ -244,7 +244,7 @@ fn the_model_cannot_approve() {
     project.hook("user-prompt-expansion", "prompt_sdd");
     project.write("SPEC.md", VERIFY_NEEDS_DONE_FILE);
 
-    let reply = project.hook("pre-tool-use", "skill_sdd-aprobar");
+    let reply = project.hook("pre-tool-use", "skill_sdd-approve");
 
     assert!(reply.is_blocked());
     assert!(reply.reason().contains("only the user"));
@@ -266,7 +266,7 @@ fn changing_the_spec_after_approval_withdraws_it() {
 fn cancelling_skips_verification() {
     let project = approved_project();
 
-    project.hook("user-prompt-expansion", "prompt_sdd-cancelar");
+    project.hook("user-prompt-expansion", "prompt_sdd-cancel");
 
     assert_eq!(project.phase(), "idle");
     assert!(!project.hook("stop", "stop").is_blocked());
@@ -329,7 +329,7 @@ fn specifying_detects_files_changed_by_any_means() {
     assert!(stop.is_blocked());
     assert!(stop.reason().contains("tracked.txt"), "{}", stop.reason());
 
-    let approval = project.hook("user-prompt-expansion", "prompt_sdd-aprobar");
+    let approval = project.hook("user-prompt-expansion", "prompt_sdd-approve");
     assert!(approval.is_blocked());
     assert!(approval.reason().contains("tracked.txt"));
 
@@ -337,7 +337,7 @@ fn specifying_detects_files_changed_by_any_means() {
     assert!(!project.hook("stop", "stop").is_blocked());
     assert!(
         !project
-            .hook("user-prompt-expansion", "prompt_sdd-aprobar")
+            .hook("user-prompt-expansion", "prompt_sdd-approve")
             .is_blocked()
     );
     assert_eq!(project.phase(), "building");

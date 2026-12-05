@@ -290,7 +290,7 @@ fn apply_follows_claude_config_dir_and_xdg_state_home() {
 }
 
 const SKILLS_ON: &str = "version = 1\n[skills]\ninstall = [\"sdd\"]\n";
-const SDD: [&str; 3] = ["sdd", "sdd-aprobar", "sdd-cancelar"];
+const SDD: [&str; 3] = ["sdd", "sdd-approve", "sdd-cancel"];
 
 impl Home {
     /// A skill of the user's own, which tequio must never touch.
@@ -323,7 +323,7 @@ fn apply_installs_the_sdd_skills_and_nothing_else() {
     );
     assert_eq!(home.read(".claude/skills/mine/SKILL.md"), mine);
     assert!(
-        home.read(".claude/skills/sdd-aprobar/SKILL.md")
+        home.read(".claude/skills/sdd-approve/SKILL.md")
             .contains("disable-model-invocation: true")
     );
 
@@ -456,7 +456,7 @@ fn sections_left_out_of_the_file_are_not_touched() {
         text.contains("persona → not in tequio.toml, left as is"),
         "{text}"
     );
-    assert!(text.contains("skills → not in tequio.toml, left as is (installed by tequio: /sdd, /sdd-aprobar, /sdd-cancelar)"), "{text}");
+    assert!(text.contains("skills → not in tequio.toml, left as is (installed by tequio: /sdd, /sdd-approve, /sdd-cancel)"), "{text}");
     assert!(text.contains("Nothing to apply."), "{text}");
     assert_eq!(home.read(".claude/CLAUDE.md"), claude_md);
     assert_eq!(home.tree(".claude/skills"), skills);
