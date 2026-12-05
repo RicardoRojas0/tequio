@@ -1,0 +1,1 @@
+{ "session_id": "abc123", "transcript_path": "/home/user/.claude/projects/example/abc123.jsonl", "cwd": "__CWD__", "permission_mode": "default", "hook_event_name": "SessionStart", "source": "startup" }
