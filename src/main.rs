@@ -1,3 +1,4 @@
+mod claude_paths;
 mod config;
 mod doctor;
 mod flow;
@@ -87,7 +88,7 @@ fn run_plan(config_path: Option<PathBuf>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let current = match plan::current::read(&home) {
+    let current = match plan::current::read(&claude_paths(&home)) {
         Ok(current) => current,
         Err(err) => {
             eprintln!("✗ {err}");
@@ -100,6 +101,12 @@ fn run_plan(config_path: Option<PathBuf>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Claude Code's files, following `CLAUDE_CONFIG_DIR` like Claude Code does.
+fn claude_paths(home: &Path) -> claude_paths::ClaudePaths {
+    let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
+    claude_paths::ClaudePaths::resolve(home, config_dir.as_deref())
+}
+
 fn run_doctor() -> ExitCode {
     let Some(home) = std::env::var_os("HOME") else {
         eprintln!("✗ HOME is not set");
@@ -107,8 +114,9 @@ fn run_doctor() -> ExitCode {
     };
     let path_var = std::env::var_os("PATH").unwrap_or_default();
 
+    let paths = claude_paths(Path::new(&home));
     let report = doctor::run(&doctor::Environment {
-        home: Path::new(&home),
+        config_dir: &paths.config_dir,
         path_var: &path_var,
     });
     print!("{report}");

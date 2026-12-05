@@ -8,20 +8,22 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
+use crate::claude_paths::ClaudePaths;
+
 #[derive(Debug, Default)]
 pub struct Current {
-    /// `~/.claude/settings.json`
+    /// `settings.json` in Claude Code's config directory.
     pub settings_path: PathBuf,
     pub allow: Vec<String>,
     pub deny: Vec<String>,
-    /// `~/.claude.json`, where Claude Code keeps user-scope MCP servers.
+    /// `.claude.json`, where Claude Code keeps user-scope MCP servers.
     pub mcp_path: PathBuf,
     pub mcp: BTreeMap<String, Value>,
 }
 
-pub fn read(home: &Path) -> Result<Current, String> {
-    let settings_path = home.join(".claude").join("settings.json");
-    let mcp_path = home.join(".claude.json");
+pub fn read(paths: &ClaudePaths) -> Result<Current, String> {
+    let settings_path = paths.settings();
+    let mcp_path = paths.state_file.clone();
 
     let settings = read_json_object(&settings_path)?;
     let permissions = settings.get("permissions").cloned().unwrap_or_default();
@@ -88,7 +90,7 @@ mod tests {
     #[test]
     fn missing_files_read_as_empty() {
         let home = TempDir::new().unwrap();
-        let current = read(home.path()).unwrap();
+        let current = read(&ClaudePaths::resolve(home.path(), None)).unwrap();
         assert!(current.allow.is_empty());
         assert!(current.mcp.is_empty());
     }
@@ -108,7 +110,7 @@ mod tests {
         )
         .unwrap();
 
-        let current = read(home.path()).unwrap();
+        let current = read(&ClaudePaths::resolve(home.path(), None)).unwrap();
 
         assert_eq!(current.allow, ["Read"]);
         assert_eq!(current.deny, ["Bash(rm:*)"]);
@@ -119,7 +121,7 @@ mod tests {
     fn invalid_json_is_an_error() {
         let home = TempDir::new().unwrap();
         fs::write(home.path().join(".claude.json"), "{ nope").unwrap();
-        let err = read(home.path()).unwrap_err();
+        let err = read(&ClaudePaths::resolve(home.path(), None)).unwrap_err();
         assert!(err.contains("invalid JSON"), "{err}");
     }
 
@@ -132,7 +134,7 @@ mod tests {
             r#"{ "permissions": { "allow": [1] } }"#,
         )
         .unwrap();
-        let err = read(home.path()).unwrap_err();
+        let err = read(&ClaudePaths::resolve(home.path(), None)).unwrap_err();
         assert!(err.contains("permissions.allow"), "{err}");
     }
 }

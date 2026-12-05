@@ -211,3 +211,37 @@ fn broken_claude_code_files_are_reported() {
     assert_eq!(output.status.code(), Some(1));
     assert!(stderr(&output).contains(".claude.json: invalid JSON"));
 }
+
+#[test]
+fn follows_claude_config_dir() {
+    let home = TempDir::new().unwrap();
+    let config_dir = home.path().join("claude-work");
+    fs::create_dir(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("settings.json"),
+        r#"{ "permissions": { "allow": ["Bash(cargo test:*)"] } }"#,
+    )
+    .unwrap();
+    // As `claude mcp add --scope user` writes it with CLAUDE_CONFIG_DIR set.
+    fs::write(
+        config_dir.join(".claude.json"),
+        r#"{ "mcpServers": { "context7": { "type": "stdio", "command": "npx",
+             "args": ["-y", "@upstash/context7-mcp"], "env": {} } } }"#,
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_tequio"))
+        .args(["plan", "--config", &example()])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("CLAUDE_CONFIG_DIR", &config_dir)
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("claude-work/settings.json"), "{text}");
+    assert!(text.contains("claude-work/.claude.json"), "{text}");
+    assert!(text.contains("= allow Bash(cargo test:*)"), "{text}");
+    assert!(text.contains("= context7 (local: npx)"), "{text}");
+}

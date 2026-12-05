@@ -9,7 +9,8 @@ const CLAUDE_BINARY: &str = "claude";
 
 /// The parts of the environment `doctor` inspects, passed in so tests can fake them.
 pub struct Environment<'a> {
-    pub home: &'a Path,
+    /// Claude Code's config directory, `~/.claude` unless `CLAUDE_CONFIG_DIR` moves it.
+    pub config_dir: &'a Path,
     pub path_var: &'a OsStr,
 }
 
@@ -45,12 +46,11 @@ impl fmt::Display for Report {
 
 pub fn run(env: &Environment) -> Report {
     Report {
-        checks: vec![check_config_dir(env.home), check_binary(env.path_var)],
+        checks: vec![check_config_dir(env.config_dir), check_binary(env.path_var)],
     }
 }
 
-fn check_config_dir(home: &Path) -> Check {
-    let dir = home.join(".claude");
+fn check_config_dir(dir: &Path) -> Check {
     if dir.is_dir() {
         Check::Passed(format!("Claude Code config directory: {}", dir.display()))
     } else {
@@ -127,7 +127,7 @@ mod tests {
 
     fn report(home: &TempDir, bin: &TempDir) -> Report {
         run(&Environment {
-            home: home.path(),
+            config_dir: &home.path().join(".claude"),
             path_var: bin.path().as_os_str(),
         })
     }
