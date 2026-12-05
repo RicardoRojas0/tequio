@@ -1,12 +1,12 @@
 # ¿Sigue siendo SDD el mejor flujo para agentes de código?
 
-Investigación S0 de `config-layer` · 2026-12-04
+Investigación S0 de `tequio` · 2026-12-04
 
 ## Respuesta corta
 
 No como flujo por defecto. La evidencia disponible apunta a que el SDD completo (varias fases con un documento por fase) compensa en tareas grandes, nuevas o de alto riesgo, y sobra en tareas pequeñas y correcciones de bugs. Lo que sí tiene respaldo consistente es una versión ligera: aclarar la intención antes de delegar, escribir criterios de aceptación que se puedan ejecutar y verificar el resultado con mecanismos que el agente no pueda saltarse.
 
-La recomendación para `config-layer` está al final (sección 6). Es una propuesta: la decisión es tuya.
+La recomendación para `tequio` está al final (sección 6). Es una propuesta: la decisión es tuya.
 
 ## 1. Qué evaluamos
 
@@ -87,7 +87,7 @@ No encontré estudios controlados con agentes actuales en repositorios reales qu
 
 ### 4.4 Archivos de contexto (CLAUDE.md / AGENTS.md)
 
-No son un flujo de trabajo, pero afectan directamente a los componentes de persona y skills de `config-layer`:
+No son un flujo de trabajo, pero afectan directamente a los componentes de persona y skills de `tequio`:
 
 - **Éxito y coste:** los archivos de contexto no mejoran en general la tasa de éxito y aumentan el coste de inferencia más de un 20 %. Las instrucciones se siguen bien; los resúmenes del repositorio no ayudan [F14].
 - **Por qué fallan los agentes:** en una ablación con Claude Code y Codex, la estrategia de contexto no cambió la corrección de forma medible. Los fallos venían de habilidad de implementación, no de falta de conocimiento del repositorio [F15].
@@ -103,7 +103,7 @@ No son un flujo de trabajo, pero afectan directamente a los componentes de perso
 | TDD guiado | La más consistente en benchmarks [F7]–[F10] | Cuando el comportamiento se puede expresar en tests | Trabajo exploratorio o de UI difícil de testear | Escribir o revisar tests; sobreajuste a los tests [F12] |
 | Prompt directo con verificación | Recomendación de proveedor [F13]; los controles deterministas fallan menos que los autoaplicados [F3] | Bugs y tareas pequeñas | Cuando no está clara la intención | Bajo |
 
-## 6. Recomendación para `config-layer` (pendiente de tu decisión)
+## 6. Recomendación para `tequio` (pendiente de tu decisión)
 
 1. **No empaquetar el SDD completo de Gentle-AI.** Encaja con un uso ocasional en features grandes, y [F2] muestra que casi todos acaban personalizándolo de todos modos.
 2. **Incluir una sola skill de SDD ligero**, invocable bajo demanda: entrevista → `SPEC.md` con criterios de aceptación ejecutables → construcción → revisión contra la especificación por un subagente limpio. Es tu forma de trabajar actual, y la respaldan [F13] y el beneficio individual descrito en [F2].

@@ -1,6 +1,6 @@
 # Cómo resuelven el flujo de trabajo los proyectos de GitHub
 
-Investigación S0b de `config-layer` · 2026-12-04 · complementa [sdd-sota.md](sdd-sota.md)
+Investigación S0b de `tequio` · 2026-12-04 · complementa [sdd-sota.md](sdd-sota.md)
 
 ## Respuesta corta
 
@@ -53,7 +53,7 @@ Las quejas más comentadas sobre el flujo en sí son tres:
 - Spec Kit #1414 (79).
 - Kiro #413 (162).
 
-Un caso directamente relevante para `config-layer`: en GSD #803 (35 comentarios), las preguntas de la fase discuss se respondían solas. La causa resultó ser una regresión de Claude Code 2.1.63, no de GSD. Una capa de configuración depende de los formatos y del comportamiento de Claude Code, que cambian.
+Un caso directamente relevante para `tequio`: en GSD #803 (35 comentarios), las preguntas de la fase discuss se respondían solas. La causa resultó ser una regresión de Claude Code 2.1.63, no de GSD. Una capa de configuración depende de los formatos y del comportamiento de Claude Code, que cambian.
 
 **3.2 Exceso de texto y tokens.**
 
@@ -116,4 +116,4 @@ Una nota sobre Gentle-AI: sus issues más comentados (hasta 405 comentarios, por
 - **Especificación a nivel de intención y criterios de aceptación**, sin código dentro (#895 y [S0 F2]).
 - **Pocas skills**, para no competir con las tuyas (#611).
 - **Verificación final determinista** (tests o un hook), en vez de confiar en la skill.
-- **Pensar desde ya en los cambios de Claude Code** (GSD #803): `config-layer` debería poder detectar cuándo cambia el formato que escribe. Es candidato para el `doctor` de S1.
+- **Pensar desde ya en los cambios de Claude Code** (GSD #803): `tequio` debería poder detectar cuándo cambia el formato que escribe. Es candidato para el `doctor` de S1.
