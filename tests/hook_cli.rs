@@ -59,6 +59,29 @@ impl Project {
         self.dir.path()
     }
 
+    /// A project inside a git repository with one committed file, `tracked.txt`.
+    fn with_git() -> Self {
+        let project = Self::new();
+        project.write("tracked.txt", "original\n");
+        project.git(&["init", "-q"]);
+        project.git(&["add", "tracked.txt"]);
+        project.git(&["commit", "-q", "-m", "initial"]);
+        project
+    }
+
+    fn git(&self, args: &[&str]) {
+        let status = Command::new("git")
+            .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(self.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
     fn write(&self, name: &str, content: &str) {
         fs::write(self.path().join(name), content).unwrap();
     }
@@ -292,4 +315,74 @@ fn broken_input_fails_without_blocking() {
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("invalid hook input"));
+}
+
+#[test]
+fn specifying_detects_files_changed_by_any_means() {
+    let project = Project::with_git();
+    project.hook("user-prompt-expansion", "prompt_sdd");
+    project.write("SPEC.md", VERIFY_NEEDS_DONE_FILE);
+    // As if a script or an MCP server wrote it: no hook saw the write.
+    project.write("tracked.txt", "changed\n");
+
+    let stop = project.hook("stop", "stop");
+    assert!(stop.is_blocked());
+    assert!(stop.reason().contains("tracked.txt"), "{}", stop.reason());
+
+    let approval = project.hook("user-prompt-expansion", "prompt_sdd-aprobar");
+    assert!(approval.is_blocked());
+    assert!(approval.reason().contains("tracked.txt"));
+
+    project.write("tracked.txt", "original\n");
+    assert!(!project.hook("stop", "stop").is_blocked());
+    assert!(
+        !project
+            .hook("user-prompt-expansion", "prompt_sdd-aprobar")
+            .is_blocked()
+    );
+    assert_eq!(project.phase(), "building");
+}
+
+#[test]
+fn specifying_detects_new_untracked_files() {
+    let project = Project::with_git();
+    project.hook("user-prompt-expansion", "prompt_sdd");
+
+    project.write("hello.txt", "hi");
+
+    let stop = project.hook("stop", "stop");
+    assert!(stop.is_blocked());
+    assert!(stop.reason().contains("hello.txt"));
+}
+
+#[test]
+fn changes_made_before_sdd_are_not_blamed() {
+    let project = Project::with_git();
+    project.write("tracked.txt", "work in progress\n");
+
+    project.hook("user-prompt-expansion", "prompt_sdd");
+    project.write("SPEC.md", VERIFY_NEEDS_DONE_FILE);
+
+    assert!(!project.hook("stop", "stop").is_blocked());
+}
+
+#[test]
+fn running_sdd_again_accepts_the_changes() {
+    let project = Project::with_git();
+    project.hook("user-prompt-expansion", "prompt_sdd");
+    project.write("tracked.txt", "changed by the user\n");
+
+    let restarted = project.hook("user-prompt-expansion", "prompt_sdd");
+
+    assert!(!restarted.context().contains("Change detection is off"));
+    assert!(!project.hook("stop", "stop").is_blocked());
+}
+
+#[test]
+fn outside_git_the_model_is_told_detection_is_off() {
+    let project = Project::new();
+
+    let started = project.hook("user-prompt-expansion", "prompt_sdd");
+
+    assert!(started.context().contains("Change detection is off"));
 }

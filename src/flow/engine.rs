@@ -1,10 +1,10 @@
 //! The flow's rules: what each phase blocks and what moves it to the next one.
 //!
-//! Pure: callers read SPEC.md, run the verify command and store the state.
+//! Pure: everything it needs from the project comes through `Workspace`.
 
 use super::bash;
 use super::spec;
-use super::state::State;
+use super::state::{Snapshot, State};
 
 /// Starts the flow: the user types `/sdd`.
 pub const START: &str = "sdd";
@@ -12,19 +12,33 @@ pub const START: &str = "sdd";
 pub const APPROVE: &str = "sdd-aprobar";
 /// Leaves the flow: only the user may run it.
 pub const CANCEL: &str = "sdd-cancelar";
-
-const MAX_OUTPUT_CHARS: usize = 4000;
 /// Where the flow keeps its state, relative to the project root.
 pub const STATE_DIR: &str = ".tequio";
+
+const MAX_OUTPUT_CHARS: usize = 4000;
+const MAX_LISTED_FILES: usize = 10;
 
 const SPECIFYING_CONTEXT: &str = "tequio flow: phase SPECIFYING. Only SPEC.md may be edited. \
 Write the spec with a ```verify block holding the command that checks the work, \
 then ask the user to approve it with /sdd-aprobar.";
 
+const NO_DETECTION_CONTEXT: &str = " Change detection is off: the project is not a git repository.";
+
 const BUILDING_CONTEXT: &str = "tequio flow: phase BUILDING. SPEC.md is approved; changing it \
 withdraws the approval. Its verify command must pass before you finish.";
 
 const CANCELLED_CONTEXT: &str = "tequio flow: cancelled by the user. Nothing is enforced now.";
+
+/// What the rules need from the project.
+pub trait Workspace {
+    /// SPEC.md's content, if it exists.
+    fn spec(&self) -> Option<&str>;
+    /// The project's current changes, or `None` outside a git repository.
+    /// SPEC.md and the flow state are never part of it.
+    fn snapshot(&self) -> Option<Snapshot>;
+    /// Runs the verify command from the approved SPEC.md.
+    fn verify(&self, command: &str) -> Verification;
+}
 
 /// A tool call, reduced to what the flow cares about.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,26 +89,30 @@ pub struct Verification {
 pub fn on_session_start(state: &State) -> Reply {
     match state {
         State::Idle => Reply::Allow,
-        State::Specifying => Reply::AllowWithContext(SPECIFYING_CONTEXT.into()),
+        State::Specifying { baseline } => Reply::AllowWithContext(specifying_context(baseline)),
         State::Building { .. } => Reply::AllowWithContext(BUILDING_CONTEXT.into()),
     }
 }
 
-/// A slash command the user typed. `spec` is SPEC.md's content, if it exists.
-pub fn on_user_command(state: &State, command: &str, spec: Option<&str>) -> Step {
+/// A slash command the user typed.
+pub fn on_user_command(state: &State, command: &str, workspace: &impl Workspace) -> Step {
     if is_command(command, START) {
-        allow_with(SPECIFYING_CONTEXT, State::Specifying)
+        let baseline = workspace.snapshot();
+        Step {
+            reply: Reply::AllowWithContext(specifying_context(&baseline)),
+            next: State::Specifying { baseline },
+        }
     } else if is_command(command, CANCEL) {
         allow_with(CANCELLED_CONTEXT, State::Idle)
     } else if is_command(command, APPROVE) {
-        approve(state, spec)
+        approve(state, workspace)
     } else {
         stay(state, Reply::Allow)
     }
 }
 
-pub fn on_tool(state: &State, call: &ToolCall, spec: Option<&str>) -> Step {
-    let state = check_approval(state, spec);
+pub fn on_tool(state: &State, call: &ToolCall, workspace: &impl Workspace) -> Step {
+    let state = check_approval(state, workspace);
     let reply = match (&state, call) {
         (_, ToolCall::Skill(name)) if is_command(name, APPROVE) || is_command(name, CANCEL) => {
             Reply::Block(format!(
@@ -105,7 +123,7 @@ pub fn on_tool(state: &State, call: &ToolCall, spec: Option<&str>) -> Step {
         (_, ToolCall::Edit(EditTarget::FlowState)) => Reply::Block(
             "tequio: the flow state in .tequio/ is managed by tequio and cannot be edited.".into(),
         ),
-        (State::Specifying, ToolCall::Bash(command)) if !bash::is_read_only(command) => {
+        (State::Specifying { .. }, ToolCall::Bash(command)) if !bash::is_read_only(command) => {
             Reply::Block(
                 "tequio: phase SPECIFYING, Bash may only run read-only commands (ls, cat, grep, \
                  rg, find, git log/diff/status...) without redirections or $ expansions. Use \
@@ -120,8 +138,8 @@ pub fn on_tool(state: &State, call: &ToolCall, spec: Option<&str>) -> Step {
                     .into(),
             )
         }
-        (State::Specifying, ToolCall::Edit(EditTarget::Spec)) => Reply::Allow,
-        (State::Specifying, ToolCall::Edit(_)) => Reply::Block(
+        (State::Specifying { .. }, ToolCall::Edit(EditTarget::Spec)) => Reply::Allow,
+        (State::Specifying { .. }, ToolCall::Edit(_)) => Reply::Block(
             "tequio: phase SPECIFYING, only SPEC.md may be edited until the user approves it \
              with /sdd-aprobar."
                 .into(),
@@ -131,43 +149,47 @@ pub fn on_tool(state: &State, call: &ToolCall, spec: Option<&str>) -> Step {
     Step { reply, next: state }
 }
 
-/// The model tries to finish. `verify` runs the approved command.
-pub fn on_stop(
-    state: &State,
-    spec: Option<&str>,
-    verify: impl FnOnce(&str) -> Verification,
-) -> Step {
-    let state = check_approval(state, spec);
-    let State::Building {
-        verify: command, ..
-    } = &state
-    else {
-        return stay(&state, Reply::Allow);
-    };
-
-    let result = verify(command);
-    if result.passed {
-        return Step {
-            reply: Reply::Allow,
-            next: State::Idle,
-        };
+/// The model tries to finish.
+pub fn on_stop(state: &State, workspace: &impl Workspace) -> Step {
+    let state = check_approval(state, workspace);
+    match &state {
+        State::Building {
+            verify: command, ..
+        } => {
+            let result = workspace.verify(command);
+            if result.passed {
+                return allow_with_nothing(State::Idle);
+            }
+            let reason = format!(
+                "tequio: the verify command from the approved SPEC.md failed, fix the work \
+                 before finishing.\n$ {command}\n{}",
+                tail(&result.output, MAX_OUTPUT_CHARS)
+            );
+            stay(&state, Reply::Block(reason))
+        }
+        State::Specifying { baseline } => match changed_since(baseline, workspace) {
+            Some(files) => {
+                let reason = format!(
+                    "tequio: phase SPECIFYING, but files other than SPEC.md changed: {files}. \
+                     Revert them before finishing: the user has not approved SPEC.md yet. If \
+                     the user changed them, ask them to run /sdd again to accept the changes."
+                );
+                stay(&state, Reply::Block(reason))
+            }
+            None => stay(&state, Reply::Allow),
+        },
+        State::Idle => stay(&state, Reply::Allow),
     }
-    let reason = format!(
-        "tequio: the verify command from the approved SPEC.md failed, fix the work before \
-         finishing.\n$ {command}\n{}",
-        tail(&result.output, MAX_OUTPUT_CHARS)
-    );
-    stay(&state, Reply::Block(reason))
 }
 
-fn approve(state: &State, spec: Option<&str>) -> Step {
+fn approve(state: &State, workspace: &impl Workspace) -> Step {
     if *state == State::Idle {
         return block(
             state,
             "tequio: nothing to approve, start the flow with /sdd first.",
         );
     }
-    let Some(content) = spec else {
+    let Some(content) = workspace.spec() else {
         return block(
             state,
             "tequio: SPEC.md not found in the project root, write it before approving.",
@@ -179,6 +201,17 @@ fn approve(state: &State, spec: Option<&str>) -> Step {
             "tequio: SPEC.md has no ```verify block with the command that checks the work.",
         );
     };
+    if let State::Specifying { baseline } = state
+        && let Some(files) = changed_since(baseline, workspace)
+    {
+        return block(
+            state,
+            &format!(
+                "tequio: files other than SPEC.md changed while specifying: {files}. Revert \
+                 them, or run /sdd again to accept them as the new starting point."
+            ),
+        );
+    }
     allow_with(
         BUILDING_CONTEXT,
         State::Building {
@@ -189,14 +222,52 @@ fn approve(state: &State, spec: Option<&str>) -> Step {
 }
 
 /// Withdraws the approval when SPEC.md is missing or differs from the approved version.
-fn check_approval(state: &State, spec: Option<&str>) -> State {
+fn check_approval(state: &State, workspace: &impl Workspace) -> State {
     match state {
         State::Building { spec_sha256, .. }
-            if spec.map(spec::sha256).as_ref() != Some(spec_sha256) =>
+            if workspace.spec().map(spec::sha256).as_ref() != Some(spec_sha256) =>
         {
-            State::Specifying
+            State::Specifying {
+                baseline: workspace.snapshot(),
+            }
         }
         _ => state.clone(),
+    }
+}
+
+/// The files whose changes differ from `baseline`, listed for a message, or
+/// `None` when nothing changed or changes cannot be detected.
+fn changed_since(baseline: &Option<Snapshot>, workspace: &impl Workspace) -> Option<String> {
+    let (Some(before), Some(after)) = (baseline, workspace.snapshot()) else {
+        return None;
+    };
+    let mut changed: Vec<&str> = before
+        .keys()
+        .chain(after.keys())
+        .filter(|path| before.get(*path) != after.get(*path))
+        .map(String::as_str)
+        .collect();
+    changed.sort_unstable();
+    changed.dedup();
+    if changed.is_empty() {
+        return None;
+    }
+    let mut listed = changed
+        .iter()
+        .take(MAX_LISTED_FILES)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if changed.len() > MAX_LISTED_FILES {
+        listed.push_str(&format!(" and {} more", changed.len() - MAX_LISTED_FILES));
+    }
+    Some(listed)
+}
+
+fn specifying_context(baseline: &Option<Snapshot>) -> String {
+    match baseline {
+        Some(_) => SPECIFYING_CONTEXT.into(),
+        None => format!("{SPECIFYING_CONTEXT}{NO_DETECTION_CONTEXT}"),
     }
 }
 
@@ -237,11 +308,88 @@ fn allow_with(context: &str, next: State) -> Step {
     }
 }
 
+fn allow_with_nothing(next: State) -> Step {
+    Step {
+        reply: Reply::Allow,
+        next,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     use super::*;
 
     const SPEC: &str = "# Spec\n\n```verify\ncargo test\n```\n";
+
+    /// A project in memory: SPEC.md, the git changes and the verify result.
+    struct Fake {
+        spec: Option<&'static str>,
+        snapshot: Option<Snapshot>,
+        passes: bool,
+        ran: RefCell<Vec<String>>,
+    }
+
+    impl Fake {
+        fn with_spec(spec: Option<&'static str>) -> Self {
+            Self {
+                spec,
+                snapshot: Some(Snapshot::new()),
+                passes: true,
+                ran: RefCell::default(),
+            }
+        }
+
+        fn failing(mut self) -> Self {
+            self.passes = false;
+            self
+        }
+
+        fn changed(mut self, path: &str, fingerprint: &str) -> Self {
+            self.snapshot
+                .get_or_insert_with(Snapshot::new)
+                .insert(path.into(), fingerprint.into());
+            self
+        }
+
+        fn outside_git(mut self) -> Self {
+            self.snapshot = None;
+            self
+        }
+    }
+
+    impl Workspace for Fake {
+        fn spec(&self) -> Option<&str> {
+            self.spec
+        }
+
+        fn snapshot(&self) -> Option<Snapshot> {
+            self.snapshot.clone()
+        }
+
+        fn verify(&self, command: &str) -> Verification {
+            self.ran.borrow_mut().push(command.into());
+            Verification {
+                passed: self.passes,
+                output: if self.passes {
+                    String::new()
+                } else {
+                    "test result: FAILED".into()
+                },
+            }
+        }
+    }
+
+    fn ws(spec: Option<&'static str>) -> Fake {
+        Fake::with_spec(spec)
+    }
+
+    fn specifying() -> State {
+        State::Specifying {
+            baseline: Some(Snapshot::new()),
+        }
+    }
 
     fn building() -> State {
         State::Building {
@@ -258,36 +406,44 @@ mod tests {
         matches!(reply, Reply::Block(_))
     }
 
-    fn passing(_: &str) -> Verification {
-        Verification {
-            passed: true,
-            output: String::new(),
-        }
-    }
-
-    fn failing(_: &str) -> Verification {
-        Verification {
-            passed: false,
-            output: "test result: FAILED".into(),
-        }
-    }
-
     // Starting and cancelling
 
     #[test]
     fn sdd_starts_specifying_from_any_phase() {
-        for state in [State::Idle, State::Specifying, building()] {
-            let step = on_user_command(&state, "sdd", None);
-            assert_eq!(step.next, State::Specifying);
+        for state in [State::Idle, specifying(), building()] {
+            let step = on_user_command(&state, "sdd", &ws(None));
+            assert_eq!(step.next, specifying());
             assert!(matches!(step.reply, Reply::AllowWithContext(_)));
         }
     }
 
     #[test]
+    fn sdd_records_the_changes_already_there() {
+        let workspace = ws(None).changed("src/lib.rs", "abc");
+        let step = on_user_command(&State::Idle, "sdd", &workspace);
+        assert_eq!(
+            step.next,
+            State::Specifying {
+                baseline: workspace.snapshot()
+            }
+        );
+    }
+
+    #[test]
+    fn sdd_outside_git_says_detection_is_off() {
+        let step = on_user_command(&State::Idle, "sdd", &ws(None).outside_git());
+        assert_eq!(step.next, State::Specifying { baseline: None });
+        let Reply::AllowWithContext(context) = step.reply else {
+            panic!("expected context");
+        };
+        assert!(context.contains("Change detection is off"), "{context}");
+    }
+
+    #[test]
     fn cancel_returns_to_idle_from_any_phase() {
-        for state in [State::Idle, State::Specifying, building()] {
+        for state in [State::Idle, specifying(), building()] {
             assert_eq!(
-                on_user_command(&state, "sdd-cancelar", None).next,
+                on_user_command(&state, "sdd-cancelar", &ws(None)).next,
                 State::Idle
             );
         }
@@ -295,15 +451,15 @@ mod tests {
 
     #[test]
     fn other_commands_change_nothing() {
-        let step = on_user_command(&State::Specifying, "review", Some(SPEC));
-        assert_eq!(step, stay(&State::Specifying, Reply::Allow));
+        let step = on_user_command(&specifying(), "review", &ws(Some(SPEC)));
+        assert_eq!(step, stay(&specifying(), Reply::Allow));
     }
 
     #[test]
     fn plugin_prefixed_commands_count() {
         assert_eq!(
-            on_user_command(&State::Idle, "tequio:sdd", None).next,
-            State::Specifying
+            on_user_command(&State::Idle, "tequio:sdd", &ws(None)).next,
+            specifying()
         );
         assert!(!is_command("sdd-aprobar", START));
     }
@@ -312,28 +468,28 @@ mod tests {
 
     #[test]
     fn approving_a_spec_with_verify_starts_building() {
-        let step = on_user_command(&State::Specifying, "sdd-aprobar", Some(SPEC));
+        let step = on_user_command(&specifying(), "sdd-aprobar", &ws(Some(SPEC)));
         assert_eq!(step.next, building());
         assert!(!is_block(&step.reply));
     }
 
     #[test]
     fn approving_without_spec_is_blocked() {
-        let step = on_user_command(&State::Specifying, "sdd-aprobar", None);
-        assert_eq!(step.next, State::Specifying);
+        let step = on_user_command(&specifying(), "sdd-aprobar", &ws(None));
+        assert_eq!(step.next, specifying());
         assert!(is_block(&step.reply));
     }
 
     #[test]
     fn approving_a_spec_without_verify_is_blocked() {
-        let step = on_user_command(&State::Specifying, "sdd-aprobar", Some("# Spec\n"));
-        assert_eq!(step.next, State::Specifying);
+        let step = on_user_command(&specifying(), "sdd-aprobar", &ws(Some("# Spec\n")));
+        assert_eq!(step.next, specifying());
         assert!(is_block(&step.reply));
     }
 
     #[test]
     fn approving_outside_the_flow_is_blocked() {
-        let step = on_user_command(&State::Idle, "sdd-aprobar", Some(SPEC));
+        let step = on_user_command(&State::Idle, "sdd-aprobar", &ws(Some(SPEC)));
         assert_eq!(step.next, State::Idle);
         assert!(is_block(&step.reply));
     }
@@ -341,7 +497,7 @@ mod tests {
     #[test]
     fn approving_again_while_building_takes_the_new_spec() {
         let new_spec = "```verify\ncargo test --all\n```";
-        let step = on_user_command(&building(), "sdd-aprobar", Some(new_spec));
+        let step = on_user_command(&building(), "sdd-aprobar", &ws(Some(new_spec)));
         assert_eq!(
             step.next,
             State::Building {
@@ -351,58 +507,82 @@ mod tests {
         );
     }
 
+    #[test]
+    fn approving_after_other_files_changed_is_blocked() {
+        let workspace = ws(Some(SPEC)).changed("src/main.rs", "new");
+        let step = on_user_command(&specifying(), "sdd-aprobar", &workspace);
+        assert_eq!(step.next, specifying());
+        let Reply::Block(reason) = step.reply else {
+            panic!("expected a block");
+        };
+        assert!(reason.contains("src/main.rs"), "{reason}");
+    }
+
+    #[test]
+    fn approving_outside_git_skips_detection() {
+        let state = State::Specifying { baseline: None };
+        let step = on_user_command(&state, "sdd-aprobar", &ws(Some(SPEC)).outside_git());
+        assert_eq!(step.next, building());
+    }
+
     // Tool calls
 
     #[test]
     fn idle_allows_every_edit() {
         for target in [EditTarget::Spec, EditTarget::Other, EditTarget::Unknown] {
-            let step = on_tool(&State::Idle, &edit(target), None);
+            let step = on_tool(&State::Idle, &edit(target), &ws(None));
             assert_eq!(step, stay(&State::Idle, Reply::Allow));
         }
     }
 
     #[test]
     fn specifying_allows_editing_the_spec_only() {
-        let spec = on_tool(&State::Specifying, &edit(EditTarget::Spec), None);
+        let spec = on_tool(&specifying(), &edit(EditTarget::Spec), &ws(None));
         assert_eq!(spec.reply, Reply::Allow);
 
         for target in [EditTarget::Other, EditTarget::Unknown] {
-            let step = on_tool(&State::Specifying, &edit(target), None);
+            let step = on_tool(&specifying(), &edit(target), &ws(None));
             assert!(is_block(&step.reply), "{target:?}");
-            assert_eq!(step.next, State::Specifying);
+            assert_eq!(step.next, specifying());
         }
     }
 
     #[test]
     fn specifying_allows_tools_that_do_not_edit() {
-        let step = on_tool(&State::Specifying, &ToolCall::Other, None);
+        let step = on_tool(&specifying(), &ToolCall::Other, &ws(None));
         assert_eq!(step.reply, Reply::Allow);
     }
 
     #[test]
     fn building_allows_edits_while_the_spec_is_unchanged() {
-        let step = on_tool(&building(), &edit(EditTarget::Other), Some(SPEC));
+        let step = on_tool(&building(), &edit(EditTarget::Other), &ws(Some(SPEC)));
         assert_eq!(step, stay(&building(), Reply::Allow));
     }
 
     #[test]
     fn a_changed_spec_withdraws_the_approval() {
-        let step = on_tool(&building(), &ToolCall::Other, Some("# Changed\n"));
-        assert_eq!(step.next, State::Specifying);
+        let workspace = ws(Some("# Changed\n")).changed("src/main.rs", "abc");
+        let step = on_tool(&building(), &ToolCall::Other, &workspace);
+        assert_eq!(
+            step.next,
+            State::Specifying {
+                baseline: workspace.snapshot()
+            }
+        );
     }
 
     #[test]
     fn a_deleted_spec_withdraws_the_approval() {
-        let step = on_tool(&building(), &edit(EditTarget::Other), None);
-        assert_eq!(step.next, State::Specifying);
+        let step = on_tool(&building(), &edit(EditTarget::Other), &ws(None));
+        assert_eq!(step.next, specifying());
         assert!(is_block(&step.reply));
     }
 
     #[test]
     fn the_model_cannot_approve_or_cancel() {
-        for state in [State::Idle, State::Specifying, building()] {
+        for state in [State::Idle, specifying(), building()] {
             for skill in ["sdd-aprobar", "sdd-cancelar", "tequio:sdd-aprobar"] {
-                let step = on_tool(&state, &ToolCall::Skill(skill.into()), Some(SPEC));
+                let step = on_tool(&state, &ToolCall::Skill(skill.into()), &ws(Some(SPEC)));
                 assert!(is_block(&step.reply), "{state:?} {skill}");
                 assert_eq!(step.next, state);
             }
@@ -412,45 +592,50 @@ mod tests {
     #[test]
     fn specifying_allows_read_only_bash_only() {
         let read = on_tool(
-            &State::Specifying,
+            &specifying(),
             &ToolCall::Bash("git log -5".into()),
-            None,
+            &ws(None),
         );
         assert_eq!(read.reply, Reply::Allow);
 
         let write = on_tool(
-            &State::Specifying,
+            &specifying(),
             &ToolCall::Bash("printf hi > a".into()),
-            None,
+            &ws(None),
         );
         assert!(is_block(&write.reply));
-        assert_eq!(write.next, State::Specifying);
+        assert_eq!(write.next, specifying());
     }
 
     #[test]
     fn building_and_idle_allow_any_bash() {
         let command = ToolCall::Bash("cargo build && rm -rf target".into());
         for state in [State::Idle, building()] {
-            assert_eq!(on_tool(&state, &command, Some(SPEC)).reply, Reply::Allow);
+            assert_eq!(
+                on_tool(&state, &command, &ws(Some(SPEC))).reply,
+                Reply::Allow
+            );
         }
     }
 
     #[test]
     fn building_blocks_bash_on_the_flow_state() {
         let command = ToolCall::Bash("rm -rf .tequio".into());
-        assert!(is_block(&on_tool(&building(), &command, Some(SPEC)).reply));
+        assert!(is_block(
+            &on_tool(&building(), &command, &ws(Some(SPEC))).reply
+        ));
     }
 
     #[test]
     fn the_model_may_start_the_flow() {
-        let step = on_tool(&State::Idle, &ToolCall::Skill("sdd".into()), None);
+        let step = on_tool(&State::Idle, &ToolCall::Skill("sdd".into()), &ws(None));
         assert_eq!(step.reply, Reply::Allow);
     }
 
     #[test]
     fn flow_state_cannot_be_edited_in_any_phase() {
-        for state in [State::Idle, State::Specifying, building()] {
-            let step = on_tool(&state, &edit(EditTarget::FlowState), Some(SPEC));
+        for state in [State::Idle, specifying(), building()] {
+            let step = on_tool(&state, &edit(EditTarget::FlowState), &ws(Some(SPEC)));
             assert!(is_block(&step.reply), "{state:?}");
         }
     }
@@ -459,21 +644,23 @@ mod tests {
 
     #[test]
     fn stopping_outside_building_runs_nothing() {
-        for state in [State::Idle, State::Specifying] {
-            let step = on_stop(&state, Some(SPEC), |_| panic!("verify must not run"));
+        for state in [State::Idle, specifying()] {
+            let workspace = ws(Some(SPEC));
+            let step = on_stop(&state, &workspace);
             assert_eq!(step, stay(&state, Reply::Allow));
+            assert!(workspace.ran.borrow().is_empty());
         }
     }
 
     #[test]
     fn passing_verification_finishes_the_flow() {
-        let step = on_stop(&building(), Some(SPEC), passing);
+        let step = on_stop(&building(), &ws(Some(SPEC)));
         assert_eq!(step, stay(&State::Idle, Reply::Allow));
     }
 
     #[test]
     fn failing_verification_blocks_with_its_output() {
-        let step = on_stop(&building(), Some(SPEC), failing);
+        let step = on_stop(&building(), &ws(Some(SPEC)).failing());
         assert_eq!(step.next, building());
         let Reply::Block(reason) = step.reply else {
             panic!("expected a block");
@@ -484,20 +671,59 @@ mod tests {
 
     #[test]
     fn verification_runs_the_approved_command() {
-        let mut ran = String::new();
-        on_stop(&building(), Some(SPEC), |command| {
-            ran = command.to_string();
-            passing(command)
-        });
-        assert_eq!(ran, "cargo test");
+        let workspace = ws(Some(SPEC));
+        on_stop(&building(), &workspace);
+        assert_eq!(*workspace.ran.borrow(), ["cargo test"]);
     }
 
     #[test]
     fn stopping_with_a_changed_spec_skips_verification_and_withdraws_approval() {
-        let step = on_stop(&building(), Some("# Changed\n"), |_| {
-            panic!("verify must not run")
-        });
-        assert_eq!(step, stay(&State::Specifying, Reply::Allow));
+        let workspace = ws(Some("# Changed\n"));
+        let step = on_stop(&building(), &workspace);
+        assert_eq!(step, stay(&specifying(), Reply::Allow));
+        assert!(workspace.ran.borrow().is_empty());
+    }
+
+    #[test]
+    fn stopping_after_other_files_changed_while_specifying_is_blocked() {
+        let workspace = ws(Some(SPEC)).changed("hello.txt", "new");
+        let step = on_stop(&specifying(), &workspace);
+        assert_eq!(step.next, specifying());
+        let Reply::Block(reason) = step.reply else {
+            panic!("expected a block");
+        };
+        assert!(reason.contains("hello.txt"), "{reason}");
+    }
+
+    #[test]
+    fn changes_present_before_sdd_are_not_blamed() {
+        let workspace = ws(Some(SPEC)).changed("draft.rs", "same");
+        let state = State::Specifying {
+            baseline: workspace.snapshot(),
+        };
+        assert_eq!(on_stop(&state, &workspace).reply, Reply::Allow);
+    }
+
+    #[test]
+    fn editing_or_reverting_a_file_dirty_before_sdd_counts_as_a_change() {
+        let before = ws(None).changed("draft.rs", "v1").snapshot();
+        let state = State::Specifying { baseline: before };
+
+        let edited = ws(None).changed("draft.rs", "v2");
+        assert!(is_block(&on_stop(&state, &edited).reply));
+
+        let reverted = ws(None);
+        assert!(is_block(&on_stop(&state, &reverted).reply));
+    }
+
+    #[test]
+    fn long_change_lists_are_shortened() {
+        let mut workspace = ws(None);
+        for n in 0..15 {
+            workspace = workspace.changed(&format!("f{n:02}"), "x");
+        }
+        let listed = changed_since(&Some(Snapshot::new()), &workspace).unwrap();
+        assert!(listed.ends_with("and 5 more"), "{listed}");
     }
 
     #[test]

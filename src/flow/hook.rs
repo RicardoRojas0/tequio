@@ -13,8 +13,9 @@ use std::process::{Command, Stdio};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::engine::{self, EditTarget, Reply, ToolCall, Verification};
-use super::state::State;
+use super::engine::{self, EditTarget, Reply, ToolCall, Verification, Workspace};
+use super::spec;
+use super::state::{Snapshot, State};
 
 const SPEC_FILE: &str = "SPEC.md";
 const STATE_DIR: &str = engine::STATE_DIR;
@@ -68,14 +69,16 @@ pub fn run(
         serde_json::from_str(stdin).map_err(|err| format!("invalid hook input: {err}"))?;
     let project = project_dir.unwrap_or(&input.cwd);
     let state = load_state(project)?;
-    let spec = read_spec(project)?;
-    let spec = spec.as_deref();
+    let workspace = ProjectWorkspace {
+        root: project,
+        spec: read_spec(project)?,
+    };
 
     let (reply, next) = match event {
         Event::SessionStart => (engine::on_session_start(&state), state.clone()),
         Event::UserPromptExpansion => {
             let command = input.command_name.as_deref().unwrap_or_default();
-            let step = engine::on_user_command(&state, command, spec);
+            let step = engine::on_user_command(&state, command, &workspace);
             (step.reply, step.next)
         }
         Event::PreToolUse => {
@@ -85,11 +88,11 @@ pub fn run(
                 input.tool_name.as_deref(),
                 &input.tool_input,
             );
-            let step = engine::on_tool(&state, &call, spec);
+            let step = engine::on_tool(&state, &call, &workspace);
             (step.reply, step.next)
         }
         Event::Stop => {
-            let step = engine::on_stop(&state, spec, |command| verify(project, command));
+            let step = engine::on_stop(&state, &workspace);
             (step.reply, step.next)
         }
     };
@@ -196,27 +199,90 @@ fn resolve(path: &Path) -> PathBuf {
     }
 }
 
-fn verify(project: &Path, command: &str) -> Verification {
-    let output = Command::new("sh")
-        .arg("-ec")
-        .arg(command)
-        .current_dir(project)
-        .stdin(Stdio::null())
-        .output();
-    match output {
-        Ok(output) => Verification {
-            passed: output.status.success(),
-            output: format!(
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            ),
-        },
-        Err(err) => Verification {
-            passed: false,
-            output: format!("could not run the verify command: {err}"),
-        },
+/// The project on disk.
+struct ProjectWorkspace<'a> {
+    root: &'a Path,
+    spec: Option<String>,
+}
+
+impl Workspace for ProjectWorkspace<'_> {
+    fn spec(&self) -> Option<&str> {
+        self.spec.as_deref()
     }
+
+    /// Lists the files git sees as changed or untracked (ignored files are not
+    /// part of it) and fingerprints their content.
+    fn snapshot(&self) -> Option<Snapshot> {
+        let toplevel = git(self.root, &["rev-parse", "--show-toplevel"])?;
+        let toplevel = Path::new(toplevel.trim_end());
+        let spec_exclude = format!(":(exclude){SPEC_FILE}");
+        let state_exclude = format!(":(exclude){STATE_DIR}");
+        let status = git(
+            self.root,
+            &[
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--no-renames",
+                "--",
+                ".",
+                &spec_exclude,
+                &state_exclude,
+            ],
+        )?;
+
+        let mut snapshot = Snapshot::new();
+        for entry in status.split('\0').filter(|entry| !entry.is_empty()) {
+            // "XY path", with the path relative to the repository root.
+            let path = entry.get(3..)?;
+            let fingerprint = match fs::read(toplevel.join(path)) {
+                Ok(content) => spec::sha256(content),
+                Err(_) => "absent".to_string(),
+            };
+            snapshot.insert(path.to_string(), fingerprint);
+        }
+        Some(snapshot)
+    }
+
+    fn verify(&self, command: &str) -> Verification {
+        let output = Command::new("sh")
+            .arg("-ec")
+            .arg(command)
+            .current_dir(self.root)
+            .stdin(Stdio::null())
+            .output();
+        match output {
+            Ok(output) => Verification {
+                passed: output.status.success(),
+                output: format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                ),
+            },
+            Err(err) => Verification {
+                passed: false,
+                output: format!("could not run the verify command: {err}"),
+            },
+        }
+    }
+}
+
+/// Runs git in `dir`; `None` if it fails, e.g. outside a repository.
+fn git(dir: &Path, args: &[&str]) -> Option<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout).ok()
 }
 
 fn read_spec(project: &Path) -> Result<Option<String>, String> {

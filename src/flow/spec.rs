@@ -5,8 +5,8 @@ use sha2::{Digest, Sha256};
 const VERIFY_FENCE: &str = "```verify";
 const FENCE: &str = "```";
 
-pub fn sha256(content: &str) -> String {
-    Sha256::digest(content.as_bytes())
+pub fn sha256(content: impl AsRef<[u8]>) -> String {
+    Sha256::digest(content.as_ref())
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
