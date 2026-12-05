@@ -41,7 +41,8 @@ fn run_hook(event: flow::hook::Event) -> ExitCode {
         eprintln!("tequio hook: cannot read stdin: {err}");
         return ExitCode::FAILURE;
     }
-    match flow::hook::run(event, &stdin) {
+    let project_dir = std::env::var_os("CLAUDE_PROJECT_DIR").map(std::path::PathBuf::from);
+    match flow::hook::run(event, &stdin, project_dir.as_deref()) {
         Ok(output) => {
             if let Some(output) = output {
                 println!("{output}");

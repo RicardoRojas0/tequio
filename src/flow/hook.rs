@@ -56,10 +56,17 @@ struct Input {
 /// Handles one hook call. Returns what to print on stdout, if anything.
 /// An error means the hook could not decide; the caller exits with 1, which
 /// Claude Code treats as non-blocking.
-pub fn run(event: Event, stdin: &str) -> Result<Option<String>, String> {
+///
+/// `project_dir` is `CLAUDE_PROJECT_DIR`. The input's `cwd` follows the model's
+/// `cd` commands, so it only stands in for the project root when that is unset.
+pub fn run(
+    event: Event,
+    stdin: &str,
+    project_dir: Option<&Path>,
+) -> Result<Option<String>, String> {
     let input: Input =
         serde_json::from_str(stdin).map_err(|err| format!("invalid hook input: {err}"))?;
-    let project = input.cwd.as_path();
+    let project = project_dir.unwrap_or(&input.cwd);
     let state = load_state(project)?;
     let spec = read_spec(project)?;
     let spec = spec.as_deref();
@@ -72,7 +79,12 @@ pub fn run(event: Event, stdin: &str) -> Result<Option<String>, String> {
             (step.reply, step.next)
         }
         Event::PreToolUse => {
-            let call = classify(project, input.tool_name.as_deref(), &input.tool_input);
+            let call = classify(
+                project,
+                &input.cwd,
+                input.tool_name.as_deref(),
+                &input.tool_input,
+            );
             let step = engine::on_tool(&state, &call, spec);
             (step.reply, step.next)
         }
@@ -116,10 +128,11 @@ fn render(event: Event, reply: &Reply) -> Option<String> {
     Some(output.to_string())
 }
 
-fn classify(project: &Path, tool_name: Option<&str>, tool_input: &Value) -> ToolCall {
+/// Relative paths in the tool input are relative to `cwd`.
+fn classify(project: &Path, cwd: &Path, tool_name: Option<&str>, tool_input: &Value) -> ToolCall {
     match tool_name {
         Some(name) if EDIT_TOOLS.contains(&name) => {
-            ToolCall::Edit(edit_target(project, tool_input))
+            ToolCall::Edit(edit_target(project, cwd, tool_input))
         }
         Some("Skill") => match tool_input.get("skill").and_then(Value::as_str) {
             Some(skill) => ToolCall::Skill(skill.to_string()),
@@ -129,14 +142,14 @@ fn classify(project: &Path, tool_name: Option<&str>, tool_input: &Value) -> Tool
     }
 }
 
-fn edit_target(project: &Path, tool_input: &Value) -> EditTarget {
+fn edit_target(project: &Path, cwd: &Path, tool_input: &Value) -> EditTarget {
     let Some(path) = PATH_FIELDS
         .iter()
         .find_map(|field| tool_input.get(field).and_then(Value::as_str))
     else {
         return EditTarget::Unknown;
     };
-    let path = resolve(&project.join(path));
+    let path = resolve(&cwd.join(path));
     if path == resolve(&project.join(SPEC_FILE)) {
         EditTarget::Spec
     } else if path.starts_with(resolve(&project.join(STATE_DIR))) {
@@ -241,7 +254,7 @@ mod tests {
     use tempfile::TempDir;
 
     fn target(project: &Path, path: &str) -> EditTarget {
-        edit_target(project, &json!({ "file_path": path }))
+        edit_target(project, project, &json!({ "file_path": path }))
     }
 
     #[test]
@@ -253,6 +266,14 @@ mod tests {
         assert_eq!(target(root, "./docs/../SPEC.md"), EditTarget::Spec);
         let absolute = root.join("SPEC.md");
         assert_eq!(target(root, absolute.to_str().unwrap()), EditTarget::Spec);
+    }
+
+    #[test]
+    fn relative_paths_are_relative_to_cwd() {
+        let project = TempDir::new().unwrap();
+        let cwd = project.path().join("sub");
+        let input = json!({ "file_path": "../SPEC.md" });
+        assert_eq!(edit_target(project.path(), &cwd, &input), EditTarget::Spec);
     }
 
     #[test]
@@ -290,6 +311,7 @@ mod tests {
         let project = TempDir::new().unwrap();
         let call = classify(
             project.path(),
+            project.path(),
             Some("NotebookEdit"),
             &json!({ "notebook_path": "analysis.ipynb" }),
         );
@@ -299,7 +321,7 @@ mod tests {
     #[test]
     fn edit_without_a_path_is_unknown() {
         let project = TempDir::new().unwrap();
-        let call = classify(project.path(), Some("Write"), &json!({}));
+        let call = classify(project.path(), project.path(), Some("Write"), &json!({}));
         assert_eq!(call, ToolCall::Edit(EditTarget::Unknown));
     }
 
@@ -307,6 +329,7 @@ mod tests {
     fn reads_the_skill_name() {
         let project = TempDir::new().unwrap();
         let call = classify(
+            project.path(),
             project.path(),
             Some("Skill"),
             &json!({ "skill": "sdd-aprobar" }),

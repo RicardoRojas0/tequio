@@ -72,21 +72,39 @@ impl Project {
         json["phase"].as_str().unwrap().to_string()
     }
 
-    /// Sends `fixture` to `tequio hook <event>`, with `cwd` pointing at this project.
+    /// Sends `fixture` to `tequio hook <event>`, as Claude Code would from this project.
     fn hook(&self, event: &str, fixture: &str) -> Reply {
+        self.hook_from("", event, fixture)
+    }
+
+    /// Like `hook`, after the model ran `cd <subdir>`: Claude Code then sends that
+    /// directory as `cwd`, while `CLAUDE_PROJECT_DIR` stays at the project root.
+    fn hook_from(&self, subdir: &str, event: &str, fixture: &str) -> Reply {
+        let root = self.path().to_str().unwrap();
+        let cwd = self.path().join(subdir);
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/hook")
             .join(format!("{fixture}.json"));
         let input = fs::read_to_string(path)
             .unwrap()
-            .replace("__CWD__", self.path().to_str().unwrap());
-        to_reply(run(event, &input))
+            .replace(
+                "\"cwd\": \"__CWD__\"",
+                &format!("\"cwd\": \"{}\"", cwd.display()),
+            )
+            .replace("__CWD__", root);
+        to_reply(run(event, &input, Some(self.path())))
     }
 }
 
-fn run(event: &str, stdin: &str) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tequio"))
+fn run(event: &str, stdin: &str, project_dir: Option<&Path>) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tequio"));
+    command
         .args(["hook", event])
+        .env_remove("CLAUDE_PROJECT_DIR");
+    if let Some(dir) = project_dir {
+        command.env("CLAUDE_PROJECT_DIR", dir);
+    }
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -237,6 +255,17 @@ fn idle_blocks_nothing_and_says_nothing() {
 }
 
 #[test]
+fn the_flow_survives_the_model_changing_directory() {
+    let project = approved_project();
+    fs::create_dir(project.path().join("sub")).unwrap();
+
+    let stop = project.hook_from("sub", "stop", "stop");
+
+    assert!(stop.is_blocked(), "verification must still run");
+    assert!(stop.reason().contains("$ cat done.txt"));
+}
+
+#[test]
 fn session_start_reports_the_phase() {
     let project = approved_project();
 
@@ -247,7 +276,7 @@ fn session_start_reports_the_phase() {
 
 #[test]
 fn broken_input_fails_without_blocking() {
-    let output = run("pre-tool-use", "{ not json");
+    let output = run("pre-tool-use", "{ not json", None);
 
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
