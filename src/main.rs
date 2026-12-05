@@ -1,5 +1,7 @@
 mod doctor;
+mod flow;
 
+use std::io::Read;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -17,11 +19,39 @@ struct Cli {
 enum Command {
     /// Check that Claude Code is installed and reachable
     Doctor,
+    /// Run the SDD flow for a Claude Code hook event (reads the hook JSON on stdin)
+    Hook {
+        #[arg(value_enum)]
+        event: flow::hook::Event,
+    },
 }
 
 fn main() -> ExitCode {
     match Cli::parse().command {
         Command::Doctor => run_doctor(),
+        Command::Hook { event } => run_hook(event),
+    }
+}
+
+/// Exit 1 on errors: Claude Code treats it as non-blocking, so a broken hook
+/// never locks the session.
+fn run_hook(event: flow::hook::Event) -> ExitCode {
+    let mut stdin = String::new();
+    if let Err(err) = std::io::stdin().read_to_string(&mut stdin) {
+        eprintln!("tequio hook: cannot read stdin: {err}");
+        return ExitCode::FAILURE;
+    }
+    match flow::hook::run(event, &stdin) {
+        Ok(output) => {
+            if let Some(output) = output {
+                println!("{output}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("tequio hook: {err}");
+            ExitCode::FAILURE
+        }
     }
 }
 
