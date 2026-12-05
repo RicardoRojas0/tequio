@@ -1,0 +1,267 @@
+//! Runs the real `tequio apply` and `tequio restore` against a fake HOME.
+#![cfg(unix)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use tempfile::TempDir;
+
+const USER_TEXT: &str = "## Rules\n\n- Mine, hand written.\n\n<!-- gentle-ai:engram-protocol -->\nEngram block\n<!-- /gentle-ai:engram-protocol -->\n";
+const PERSONA_ON: &str = "version = 1\n[persona]\nenabled = true\n";
+const PERSONA_OFF: &str = "version = 1\n";
+
+struct Home {
+    dir: TempDir,
+}
+
+impl Home {
+    fn new() -> Self {
+        let home = Self {
+            dir: TempDir::new().unwrap(),
+        };
+        home.write(
+            ".claude/settings.json",
+            r#"{ "permissions": { "allow": ["Read"] } }"#,
+        );
+        home.write(".claude.json", r#"{ "mcpServers": {} }"#);
+        home
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn file(&self, relative: &str) -> PathBuf {
+        self.path().join(relative)
+    }
+
+    fn write(&self, relative: &str, content: &str) {
+        let path = self.file(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    fn read(&self, relative: &str) -> String {
+        fs::read_to_string(self.file(relative)).unwrap()
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_tequio"));
+        command
+            .args(args)
+            .env_clear()
+            .env("HOME", self.path())
+            .stdin(Stdio::null());
+        command
+    }
+
+    /// `tequio apply --yes` with `config` as tequio.toml.
+    fn apply(&self, config: &str) -> Output {
+        self.write("tequio.toml", config);
+        let config = self.file("tequio.toml");
+        self.command(&["apply", "--yes", "--config", config.to_str().unwrap()])
+            .output()
+            .unwrap()
+    }
+
+    fn restore(&self, args: &[&str]) -> Output {
+        let mut all = vec!["restore"];
+        all.extend_from_slice(args);
+        self.command(&all).output().unwrap()
+    }
+
+    fn backups(&self) -> Vec<PathBuf> {
+        match fs::read_dir(self.file(".local/state/tequio/backups")) {
+            Ok(entries) => entries.map(|entry| entry.unwrap().path()).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8(output.stdout.clone()).unwrap()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8(output.stderr.clone()).unwrap()
+}
+
+fn succeeded(output: &Output) -> bool {
+    output.status.success()
+}
+
+#[test]
+fn apply_adds_the_persona_and_restore_gives_back_the_original() {
+    let home = Home::new();
+    home.write(".claude/CLAUDE.md", USER_TEXT);
+    let settings = home.read(".claude/settings.json");
+    let state = home.read(".claude.json");
+
+    let applied = home.apply(PERSONA_ON);
+
+    assert!(succeeded(&applied), "{}", stderr(&applied));
+    let text = stdout(&applied);
+    assert!(text.contains("+ tequio persona block"), "{text}");
+    assert!(text.contains("✓ wrote"), "{text}");
+    assert!(text.contains("undo with: tequio restore"), "{text}");
+    let claude_md = home.read(".claude/CLAUDE.md");
+    assert!(
+        claude_md.starts_with(USER_TEXT),
+        "user text must stay byte for byte"
+    );
+    assert!(claude_md.contains("<!-- tequio:persona -->\n## Working style (tequio)"));
+    assert!(claude_md.ends_with("<!-- /tequio:persona -->\n"));
+    assert_eq!(home.read(".claude/settings.json"), settings);
+    assert_eq!(home.read(".claude.json"), state);
+    assert_eq!(home.backups().len(), 1);
+
+    let restored = home.restore(&[]);
+
+    assert!(succeeded(&restored), "{}", stderr(&restored));
+    assert!(stdout(&restored).contains("✓ restored"));
+    assert_eq!(home.read(".claude/CLAUDE.md"), USER_TEXT);
+}
+
+#[test]
+fn apply_creates_a_missing_claude_md_and_restore_removes_it() {
+    let home = Home::new();
+
+    assert!(succeeded(&home.apply(PERSONA_ON)));
+    assert!(home.file(".claude/CLAUDE.md").exists());
+
+    assert!(succeeded(&home.restore(&[])));
+    assert!(!home.file(".claude/CLAUDE.md").exists());
+}
+
+#[test]
+fn applying_twice_changes_nothing_the_second_time() {
+    let home = Home::new();
+    home.write(".claude/CLAUDE.md", USER_TEXT);
+    home.apply(PERSONA_ON);
+    let after_first = home.read(".claude/CLAUDE.md");
+
+    let second = home.apply(PERSONA_ON);
+
+    assert!(succeeded(&second));
+    assert!(stdout(&second).contains("= tequio persona block"));
+    assert!(stdout(&second).contains("Nothing to apply."));
+    assert_eq!(home.read(".claude/CLAUDE.md"), after_first);
+    assert_eq!(home.backups().len(), 1, "no backup when nothing is written");
+}
+
+#[test]
+fn disabling_the_persona_removes_only_its_block() {
+    let home = Home::new();
+    home.write(".claude/CLAUDE.md", USER_TEXT);
+    home.apply(PERSONA_ON);
+
+    let removed = home.apply(PERSONA_OFF);
+
+    assert!(succeeded(&removed), "{}", stderr(&removed));
+    assert!(stdout(&removed).contains("- tequio persona block"));
+    assert_eq!(home.read(".claude/CLAUDE.md"), USER_TEXT);
+}
+
+#[test]
+fn without_yes_and_without_a_terminal_nothing_is_written() {
+    let home = Home::new();
+    home.write(".claude/CLAUDE.md", USER_TEXT);
+    home.write("tequio.toml", PERSONA_ON);
+    let config = home.file("tequio.toml");
+
+    let output = home
+        .command(&["apply", "--config", config.to_str().unwrap()])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("refusing to write without confirmation"));
+    assert_eq!(home.read(".claude/CLAUDE.md"), USER_TEXT);
+    assert!(home.backups().is_empty());
+}
+
+#[test]
+fn restore_refuses_a_file_edited_after_apply_unless_forced() {
+    let home = Home::new();
+    home.write(".claude/CLAUDE.md", USER_TEXT);
+    home.apply(PERSONA_ON);
+    let edited = format!(
+        "{}\n- added later by the user\n",
+        home.read(".claude/CLAUDE.md")
+    );
+    home.write(".claude/CLAUDE.md", &edited);
+
+    let refused = home.restore(&[]);
+
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(stderr(&refused).contains("changed after tequio wrote them"));
+    assert_eq!(home.read(".claude/CLAUDE.md"), edited);
+
+    assert!(succeeded(&home.restore(&["--force"])));
+    assert_eq!(home.read(".claude/CLAUDE.md"), USER_TEXT);
+}
+
+#[test]
+fn broken_markers_stop_the_apply() {
+    let home = Home::new();
+    let broken = format!("{USER_TEXT}<!-- tequio:persona -->\nhalf a block\n");
+    home.write(".claude/CLAUDE.md", &broken);
+
+    let output = home.apply(PERSONA_ON);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout(&output).contains("tequio will not guess"));
+    assert_eq!(home.read(".claude/CLAUDE.md"), broken);
+    assert!(home.backups().is_empty());
+}
+
+#[test]
+fn other_components_are_reported_as_not_applied() {
+    let home = Home::new();
+
+    let output = home.apply(
+        "version = 1\n[persona]\nenabled = true\n[permissions]\nallow = [\"Edit\"]\n[skills]\ninstall = [\"sdd\"]\n",
+    );
+
+    assert!(succeeded(&output));
+    assert!(stdout(&output).contains("Not applied by this version yet: permissions, skills."));
+    assert_eq!(
+        home.read(".claude/settings.json"),
+        r#"{ "permissions": { "allow": ["Read"] } }"#
+    );
+}
+
+#[test]
+fn restore_list_shows_each_backup() {
+    let home = Home::new();
+    assert!(stdout(&home.restore(&["--list"])).contains("No backups"));
+
+    home.apply(PERSONA_ON);
+    home.restore(&[]);
+
+    let listed = stdout(&home.restore(&["--list"]));
+    assert!(listed.contains("restored"), "{listed}");
+    assert!(listed.contains("CLAUDE.md"), "{listed}");
+    assert!(stderr(&home.restore(&[])).contains("nothing to restore"));
+}
+
+#[test]
+fn apply_follows_claude_config_dir_and_xdg_state_home() {
+    let home = Home::new();
+    home.write("work/CLAUDE.md", USER_TEXT);
+    home.write("tequio.toml", PERSONA_ON);
+    let config = home.file("tequio.toml");
+
+    let output = home
+        .command(&["apply", "--yes", "--config", config.to_str().unwrap()])
+        .env("CLAUDE_CONFIG_DIR", home.file("work"))
+        .env("XDG_STATE_HOME", home.file("state"))
+        .output()
+        .unwrap();
+
+    assert!(succeeded(&output), "{}", stderr(&output));
+    assert!(home.read("work/CLAUDE.md").contains("tequio:persona"));
+    assert!(!home.file(".claude/CLAUDE.md").exists());
+    assert!(home.file("state/tequio/backups").is_dir());
+}
