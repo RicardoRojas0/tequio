@@ -14,10 +14,10 @@ const FILE_NAME: &str = "tequio.toml";
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub version: u32,
-    #[serde(default)]
-    pub persona: Persona,
-    #[serde(default)]
-    pub skills: Skills,
+    /// Left out: tequio does not touch the persona, whatever is there.
+    pub persona: Option<Persona>,
+    /// Left out: tequio does not touch the skills, whatever is there.
+    pub skills: Option<Skills>,
     #[serde(default)]
     pub permissions: Permissions,
     /// MCP servers by name.
@@ -30,15 +30,15 @@ pub struct Config {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Persona {
-    #[serde(default)]
+    /// `false` removes the block tequio added.
     pub enabled: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Skills {
-    /// Names of skills bundled in tequio.
-    #[serde(default)]
+    /// Bundles to install; tequio removes the ones it installed that are no
+    /// longer listed, so `[]` removes them all.
     pub install: Vec<String>,
 }
 
@@ -158,8 +158,13 @@ fn validate(config: &Config) -> Vec<String> {
             config.version
         ));
     }
-    check_names("skills.install", &config.skills.install, &mut problems);
-    for name in &config.skills.install {
+    let install = config
+        .skills
+        .as_ref()
+        .map(|skills| skills.install.as_slice())
+        .unwrap_or_default();
+    check_names("skills.install", install, &mut problems);
+    for name in install {
         if !name.trim().is_empty() && crate::skills::bundle(name).is_none() {
             problems.push(format!(
                 "skills.install: \"{name}\" is not bundled in tequio; available: {}",
@@ -263,7 +268,7 @@ mod tests {
     fn the_example_file_is_valid() {
         let example = include_str!("../../examples/tequio.toml");
         let config = parse(example).unwrap();
-        assert!(config.persona.enabled);
+        assert!(config.persona.unwrap().enabled);
         assert!(config.flow.enforce);
         assert!(!config.mcp.is_empty());
     }
@@ -271,11 +276,19 @@ mod tests {
     #[test]
     fn only_the_version_is_required() {
         let config = parse("version = 1").unwrap();
-        assert!(!config.persona.enabled);
-        assert!(config.skills.install.is_empty());
+        assert!(config.persona.is_none());
+        assert!(config.skills.is_none());
         assert!(config.permissions.allow.is_empty());
         assert!(config.mcp.is_empty());
         assert!(!config.flow.enforce);
+    }
+
+    #[test]
+    fn a_declared_section_must_say_what_it_wants() {
+        assert!(syntax_error("version = 1\n[persona]\n").contains("enabled"));
+        assert!(syntax_error("version = 1\n[skills]\n").contains("install"));
+        let config = parse("version = 1\n[skills]\ninstall = []\n").unwrap();
+        assert!(config.skills.unwrap().install.is_empty());
     }
 
     #[test]

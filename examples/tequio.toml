@@ -4,16 +4,20 @@
 # when XDG_CONFIG_HOME is set). Another file: `tequio plan --config <path>`.
 #
 # tequio only manages what this file declares: anything else already in your
-# Claude Code configuration is left alone.
+# Claude Code configuration is left alone. A section left out is not touched,
+# even if tequio installed something for it before; to take something away,
+# say so in its section (for example `enabled = false` or `install = []`).
 
 # Format version. Required.
 version = 1
 
 # The short persona tequio bundles, added to ~/.claude/CLAUDE.md.
+# `enabled = false` removes it again.
 [persona]
 enabled = true
 
 # Skills bundled in tequio, installed into ~/.claude/skills/.
+# Bundles tequio installed and you take off this list are removed.
 [skills]
 install = ["sdd"]
 

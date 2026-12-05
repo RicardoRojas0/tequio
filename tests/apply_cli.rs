@@ -10,7 +10,8 @@ use tempfile::TempDir;
 
 const USER_TEXT: &str = "## Rules\n\n- Mine, hand written.\n\n<!-- gentle-ai:engram-protocol -->\nEngram block\n<!-- /gentle-ai:engram-protocol -->\n";
 const PERSONA_ON: &str = "version = 1\n[persona]\nenabled = true\n";
-const PERSONA_OFF: &str = "version = 1\n";
+const PERSONA_OFF: &str = "version = 1\n[persona]\nenabled = false\n";
+const NOTHING: &str = "version = 1\n";
 
 struct Home {
     dir: TempDir,
@@ -384,7 +385,7 @@ fn an_installed_skill_edited_by_the_user_stops_the_apply() {
     home.apply(SKILLS_ON);
     home.write(".claude/skills/sdd/SKILL.md", "edited\n");
 
-    let output = home.apply(PERSONA_ON);
+    let output = home.apply(SKILLS_ON);
 
     assert_eq!(output.status.code(), Some(1));
     assert!(stdout(&output).contains("✗ /sdd: skills/sdd was edited after tequio installed it"));
@@ -396,7 +397,7 @@ fn dropping_the_bundle_removes_only_tequios_skills() {
     let home = Home::new().with_own_skill();
     home.apply(SKILLS_ON);
 
-    let output = home.apply(PERSONA_OFF);
+    let output = home.apply("version = 1\n[skills]\ninstall = []\n");
 
     assert!(succeeded(&output), "{}", stderr(&output));
     for name in SDD {
@@ -431,4 +432,33 @@ fn an_unknown_bundle_is_a_config_error() {
         "{}",
         stderr(&output)
     );
+}
+
+#[test]
+fn sections_left_out_of_the_file_are_not_touched() {
+    let home = Home::new();
+    home.write(".claude/CLAUDE.md", USER_TEXT);
+    let both = format!(
+        "{PERSONA_ON}{}",
+        SKILLS_ON.trim_start_matches("version = 1\n")
+    );
+    assert!(succeeded(&home.apply(&both)));
+    let claude_md = home.read(".claude/CLAUDE.md");
+    let skills = home.tree(".claude/skills");
+    assert!(claude_md.contains("tequio:persona"));
+    assert_eq!(home.backups().len(), 1);
+
+    let output = home.apply(NOTHING);
+
+    assert!(succeeded(&output), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(
+        text.contains("persona → not in tequio.toml, left as is"),
+        "{text}"
+    );
+    assert!(text.contains("skills → not in tequio.toml, left as is (installed by tequio: /sdd, /sdd-aprobar, /sdd-cancelar)"), "{text}");
+    assert!(text.contains("Nothing to apply."), "{text}");
+    assert_eq!(home.read(".claude/CLAUDE.md"), claude_md);
+    assert_eq!(home.tree(".claude/skills"), skills);
+    assert_eq!(home.backups().len(), 1);
 }

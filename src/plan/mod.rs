@@ -54,6 +54,12 @@ pub enum Section {
         name: &'static str,
         declared: String,
     },
+    /// Not in tequio.toml, but tequio installed something for it before:
+    /// left as is.
+    Unmanaged {
+        name: &'static str,
+        installed: String,
+    },
     /// tequio cannot work out a safe change; nothing will be written for it.
     Blocked {
         name: &'static str,
@@ -67,6 +73,7 @@ impl Section {
         match self {
             Section::Compared { name, .. }
             | Section::Pending { name, .. }
+            | Section::Unmanaged { name, .. }
             | Section::Blocked { name, .. } => name,
         }
     }
@@ -112,10 +119,11 @@ pub fn build(config: &Config, current: &Current) -> Plan {
 /// What `tequio apply` writes: the components in `APPLIED` that change.
 pub fn file_changes(config: &Config, current: &Current) -> Vec<FileChange> {
     let mut changes = Vec::new();
-    if let Ok(Some(persona::Edit {
-        content: Some(content),
-        ..
-    })) = persona::edit(current.claude_md.as_deref(), config.persona.enabled)
+    if let Some(declared) = &config.persona
+        && let Ok(Some(persona::Edit {
+            content: Some(content),
+            ..
+        })) = persona::edit(current.claude_md.as_deref(), declared.enabled)
     {
         changes.push(FileChange {
             path: current.claude_md_path.clone(),
@@ -124,7 +132,9 @@ pub fn file_changes(config: &Config, current: &Current) -> Vec<FileChange> {
             prune_parent: false,
         });
     }
-    let skills = skills_plan(config, current);
+    let Some(skills) = skills_plan(config, current) else {
+        return changes;
+    };
     for step in &skills.steps {
         if matches!(
             step.outcome,
@@ -155,12 +165,14 @@ pub fn file_changes(config: &Config, current: &Current) -> Vec<FileChange> {
     changes
 }
 
-fn skills_plan(config: &Config, current: &Current) -> skills::Plan {
-    skills::plan(
-        &config.skills.install,
+/// `None` when tequio.toml has no `[skills]`: then nothing changes.
+fn skills_plan(config: &Config, current: &Current) -> Option<skills::Plan> {
+    let declared = config.skills.as_ref()?;
+    Some(skills::plan(
+        &declared.install,
         &current.skills,
         &current.ledger.owned(&current.ledger_key),
-    )
+    ))
 }
 
 fn skill_file(current: &Current, skill: &str) -> PathBuf {
@@ -168,7 +180,19 @@ fn skill_file(current: &Current, skill: &str) -> PathBuf {
 }
 
 fn skills_section(config: &Config, current: &Current) -> Option<Section> {
-    let plan = skills_plan(config, current);
+    let Some(plan) = skills_plan(config, current) else {
+        let owned = current.ledger.owned(&current.ledger_key);
+        let installed: Vec<String> = owned
+            .skills
+            .keys()
+            .filter(|name| current.skills.get(*name).is_some_and(Option::is_some))
+            .map(|name| format!("/{name}"))
+            .collect();
+        return (!installed.is_empty()).then(|| Section::Unmanaged {
+            name: "skills",
+            installed: installed.join(", "),
+        });
+    };
     if plan.steps.is_empty() {
         return None;
     }
@@ -202,7 +226,18 @@ fn skills_section(config: &Config, current: &Current) -> Option<Section> {
 
 fn persona_section(config: &Config, current: &Current) -> Option<Section> {
     let target = current.claude_md_path.clone();
-    match persona::edit(current.claude_md.as_deref(), config.persona.enabled) {
+    let Some(declared) = &config.persona else {
+        // Present means tequio's block is there, up to date or not.
+        let present = matches!(
+            persona::edit(current.claude_md.as_deref(), false),
+            Ok(Some(_))
+        );
+        return present.then(|| Section::Unmanaged {
+            name: "persona",
+            installed: "tequio persona block".into(),
+        });
+    };
+    match persona::edit(current.claude_md.as_deref(), declared.enabled) {
         Ok(None) => None,
         Ok(Some(edit)) => Some(Section::Compared {
             name: "persona",
@@ -455,7 +490,7 @@ impl Plan {
                     items.iter().any(|item| item.action != Action::Keep)
                 }
                 Section::Pending { .. } => true,
-                Section::Blocked { .. } => false,
+                Section::Unmanaged { .. } | Section::Blocked { .. } => false,
             })
             .map(Section::name)
             .collect()
@@ -467,7 +502,7 @@ impl Plan {
             Section::Compared { items, .. } => items
                 .iter()
                 .any(|item| matches!(item.action, Action::Conflict(_))),
-            Section::Pending { .. } => false,
+            Section::Pending { .. } | Section::Unmanaged { .. } => false,
         })
     }
 }
@@ -505,6 +540,12 @@ impl fmt::Display for Plan {
                 }
                 Section::Pending { name, declared } => {
                     writeln!(f, "{name} → not managed by this version yet ({declared})")?;
+                }
+                Section::Unmanaged { name, installed } => {
+                    writeln!(
+                        f,
+                        "{name} → not in tequio.toml, left as is (installed by tequio: {installed})"
+                    )?;
                 }
                 Section::Blocked {
                     name,
@@ -836,7 +877,7 @@ mod tests {
         let text = String::from_utf8(added[0].after.clone().unwrap()).unwrap();
         let current = with_claude_md(Some(&text));
 
-        let plan = build(&config("version = 1"), &current);
+        let plan = build(&config("version = 1\n[persona]\nenabled = false"), &current);
 
         assert_eq!(
             actions(&plan, "persona"),
@@ -844,6 +885,74 @@ mod tests {
         );
         assert!(plan.to_string().contains("  - tequio persona block"));
         assert_eq!(plan.counts().remove, 1);
+    }
+
+    #[test]
+    fn a_persona_left_out_of_the_file_is_left_as_is() {
+        let added = file_changes(&config(PERSONA_ON), &with_claude_md(None));
+        let text = String::from_utf8(added[0].after.clone().unwrap()).unwrap();
+        let current = with_claude_md(Some(&text));
+
+        let plan = build(&config("version = 1"), &current);
+
+        assert_eq!(
+            plan.sections,
+            [Section::Unmanaged {
+                name: "persona",
+                installed: "tequio persona block".into()
+            }]
+        );
+        assert!(
+            plan.to_string()
+                .contains("persona → not in tequio.toml, left as is")
+        );
+        assert!(file_changes(&config("version = 1"), &current).is_empty());
+        assert!(
+            build(&config("version = 1"), &with_claude_md(Some("mine")))
+                .sections
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn skills_left_out_of_the_file_are_left_as_is() {
+        let config_on = config("version = 1\n[skills]\ninstall = [\"sdd\"]");
+        let mut current = current(&[], &[], json!({}));
+        let changes = file_changes(&config_on, &current);
+        for change in &changes[..3] {
+            let name = change.path.parent().unwrap().file_name().unwrap();
+            let text = String::from_utf8(change.after.clone().unwrap()).unwrap();
+            current
+                .skills
+                .insert(name.to_string_lossy().into(), Some(text));
+        }
+        current.ledger = crate::ledger::Ledger::parse(
+            std::str::from_utf8(changes[3].after.as_deref().unwrap()).unwrap(),
+            Path::new("installed.json"),
+        )
+        .unwrap();
+
+        let left_out = config("version = 1");
+        let plan = build(&left_out, &current);
+
+        assert_eq!(
+            plan.sections,
+            [Section::Unmanaged {
+                name: "skills",
+                installed: "/sdd, /sdd-aprobar, /sdd-cancelar".into()
+            }]
+        );
+        assert!(file_changes(&left_out, &current).is_empty());
+
+        let emptied = config("version = 1\n[skills]\ninstall = []");
+        let removals = file_changes(&emptied, &current);
+        assert_eq!(
+            removals
+                .iter()
+                .filter(|change| change.after.is_none())
+                .count(),
+            3
+        );
     }
 
     #[test]
