@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::permissions::{self, List, Rules};
+
 /// The only format version this build understands.
 pub const SUPPORTED_VERSION: u32 = 1;
 const FILE_NAME: &str = "tequio.toml";
@@ -18,8 +20,8 @@ pub struct Config {
     pub persona: Option<Persona>,
     /// Left out: tequio does not touch the skills, whatever is there.
     pub skills: Option<Skills>,
-    #[serde(default)]
-    pub permissions: Permissions,
+    /// Left out: tequio does not touch settings.json's permissions.
+    pub permissions: Option<Permissions>,
     /// MCP servers by name.
     #[serde(default)]
     pub mcp: BTreeMap<String, McpServer>,
@@ -42,13 +44,25 @@ pub struct Skills {
     pub install: Vec<String>,
 }
 
+/// Rules for settings.json. A list left out counts as empty: tequio removes
+/// the rules it added there.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Permissions {
-    #[serde(default)]
-    pub allow: Vec<String>,
-    #[serde(default)]
-    pub deny: Vec<String>,
+    pub allow: Option<Vec<String>>,
+    pub ask: Option<Vec<String>>,
+    pub deny: Option<Vec<String>>,
+}
+
+impl Permissions {
+    pub fn rules(&self) -> Rules {
+        let list = |rules: &Option<Vec<String>>| rules.clone().unwrap_or_default();
+        Rules {
+            allow: list(&self.allow),
+            ask: list(&self.ask),
+            deny: list(&self.deny),
+        }
+    }
 }
 
 /// A local server (`command`) or a remote one (`url`), never both.
@@ -172,19 +186,8 @@ fn validate(config: &Config) -> Vec<String> {
             ));
         }
     }
-    check_names(
-        "permissions.allow",
-        &config.permissions.allow,
-        &mut problems,
-    );
-    check_names("permissions.deny", &config.permissions.deny, &mut problems);
-    let denied: BTreeSet<&str> = config.permissions.deny.iter().map(String::as_str).collect();
-    for rule in &config.permissions.allow {
-        if denied.contains(rule.as_str()) {
-            problems.push(format!(
-                "permissions: \"{rule}\" is in both allow and deny; Claude Code applies deny"
-            ));
-        }
+    if let Some(declared) = &config.permissions {
+        check_permissions(declared, &mut problems);
     }
     for (name, server) in &config.mcp {
         check_mcp(name, server, &mut problems);
@@ -200,6 +203,39 @@ fn check_names(field: &str, values: &[String], problems: &mut Vec<String>) {
             problems.push(format!("{field}[{index}]: is empty"));
         } else if !seen.insert(value.as_str()) {
             problems.push(format!("{field}: \"{value}\" is listed more than once"));
+        }
+    }
+}
+
+fn check_permissions(declared: &Permissions, problems: &mut Vec<String>) {
+    if declared.allow.is_none() && declared.ask.is_none() && declared.deny.is_none() {
+        problems.push(
+            "permissions: list allow, ask or deny; leave [permissions] out to keep settings.json as is"
+                .into(),
+        );
+        return;
+    }
+    let rules = declared.rules();
+    for list in List::ALL {
+        let field = format!("permissions.{}", list.name());
+        check_names(&field, rules.get(list), problems);
+        for rule in rules.get(list) {
+            if let (false, Err(problem)) = (rule.trim().is_empty(), permissions::parse(rule)) {
+                problems.push(format!("{field}: \"{rule}\" {problem}"));
+            }
+        }
+    }
+    for (index, first) in List::ALL.iter().enumerate() {
+        for second in &List::ALL[index + 1..] {
+            for rule in rules.get(*first) {
+                if rules.contains(*second, rule) {
+                    problems.push(format!(
+                        "permissions: \"{rule}\" is in both {} and {}; a rule goes in one list",
+                        first.name(),
+                        second.name()
+                    ));
+                }
+            }
         }
     }
 }
@@ -278,7 +314,7 @@ mod tests {
         let config = parse("version = 1").unwrap();
         assert!(config.persona.is_none());
         assert!(config.skills.is_none());
-        assert!(config.permissions.allow.is_empty());
+        assert!(config.permissions.is_none());
         assert!(config.mcp.is_empty());
         assert!(!config.flow.enforce);
     }
@@ -339,7 +375,39 @@ mod tests {
         );
         assert_eq!(
             found,
-            ["permissions: \"Bash(rm:*)\" is in both allow and deny; Claude Code applies deny"]
+            ["permissions: \"Bash(rm:*)\" is in both allow and deny; a rule goes in one list"]
+        );
+    }
+
+    #[test]
+    fn declared_permissions_need_a_list() {
+        assert_eq!(
+            problems("version = 1\n[permissions]\n"),
+            [
+                "permissions: list allow, ask or deny; leave [permissions] out to keep settings.json as is"
+            ]
+        );
+        let rules = parse("version = 1\n[permissions]\nask = [\"Bash(git push:*)\"]\n")
+            .unwrap()
+            .permissions
+            .unwrap()
+            .rules();
+        assert_eq!(rules.ask, ["Bash(git push:*)"]);
+        assert!(rules.allow.is_empty() && rules.deny.is_empty());
+    }
+
+    #[test]
+    fn malformed_rules_are_rejected() {
+        assert_eq!(
+            problems(
+                "version = 1\n[permissions]\nallow = [\"Bash(ls\"]\n\
+                 ask = [\"Read\"]\ndeny = [\"mcp__x(y)\", \"Read\"]\n"
+            ),
+            [
+                "permissions.allow: \"Bash(ls\" must end with ) after its (",
+                "permissions.deny: \"mcp__x(y)\" MCP rules take no parentheses: use mcp__server or mcp__server__tool",
+                "permissions: \"Read\" is in both ask and deny; a rule goes in one list",
+            ]
         );
     }
 

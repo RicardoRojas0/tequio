@@ -10,14 +10,19 @@ use serde_json::{Map, Value};
 
 use crate::claude_paths::ClaudePaths;
 use crate::ledger::{self, Ledger};
+use crate::permissions::{List, Rules};
 use crate::skills;
 
 #[derive(Debug, Default)]
 pub struct Current {
     /// `settings.json` in Claude Code's config directory.
     pub settings_path: PathBuf,
-    pub allow: Vec<String>,
-    pub deny: Vec<String>,
+    /// Its bytes, or `None` if it does not exist.
+    pub settings_raw: Option<Vec<u8>>,
+    /// Its content, empty if it does not exist.
+    pub settings: Map<String, Value>,
+    /// Its `permissions` lists.
+    pub permissions: Rules,
     /// `.claude.json`, where Claude Code keeps user-scope MCP servers.
     pub mcp_path: PathBuf,
     pub mcp: BTreeMap<String, Value>,
@@ -44,10 +49,29 @@ pub fn read(paths: &ClaudePaths, state_dir: &Path) -> Result<Current, String> {
     let settings_path = paths.settings();
     let mcp_path = paths.state_file.clone();
 
-    let settings = read_json_object(&settings_path)?;
-    let permissions = settings.get("permissions").cloned().unwrap_or_default();
-    let allow = string_list(&permissions, "allow", &settings_path)?;
-    let deny = string_list(&permissions, "deny", &settings_path)?;
+    let settings_raw = read_optional(&settings_path)?;
+    let settings = match &settings_raw {
+        None => Map::new(),
+        Some(raw) => {
+            let text = std::str::from_utf8(raw)
+                .map_err(|_| format!("{}: is not UTF-8", settings_path.display()))?;
+            parse_object(text, &settings_path)?
+        }
+    };
+    let permissions = match settings.get("permissions") {
+        None => Rules::default(),
+        Some(Value::Object(lists)) => Rules {
+            allow: string_list(lists, List::Allow, &settings_path)?,
+            ask: string_list(lists, List::Ask, &settings_path)?,
+            deny: string_list(lists, List::Deny, &settings_path)?,
+        },
+        Some(_) => {
+            return Err(format!(
+                "{}: permissions is not an object",
+                settings_path.display()
+            ));
+        }
+    };
 
     let state = read_json_object(&mcp_path)?;
     let mcp = match state.get("mcpServers") {
@@ -101,8 +125,9 @@ pub fn read(paths: &ClaudePaths, state_dir: &Path) -> Result<Current, String> {
 
     Ok(Current {
         settings_path,
-        allow,
-        deny,
+        settings_raw,
+        settings,
+        permissions,
         mcp_path,
         mcp,
         claude_md_path,
@@ -132,14 +157,23 @@ fn read_json_object(path: &Path) -> Result<Map<String, Value>, String> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Map::new()),
         Err(err) => return Err(format!("cannot read {}: {err}", path.display())),
     };
-    match serde_json::from_str(&text) {
+    parse_object(&text, path)
+}
+
+fn parse_object(text: &str, path: &Path) -> Result<Map<String, Value>, String> {
+    match serde_json::from_str(text) {
         Ok(Value::Object(object)) => Ok(object),
         Ok(_) => Err(format!("{}: expected a JSON object", path.display())),
         Err(err) => Err(format!("{}: invalid JSON: {err}", path.display())),
     }
 }
 
-fn string_list(permissions: &Value, key: &str, path: &Path) -> Result<Vec<String>, String> {
+fn string_list(
+    permissions: &Map<String, Value>,
+    list: List,
+    path: &Path,
+) -> Result<Vec<String>, String> {
+    let key = list.name();
     let invalid = || {
         format!(
             "{}: permissions.{key} is not a list of strings",
@@ -169,7 +203,8 @@ mod tests {
             &home.path().join("state"),
         )
         .unwrap();
-        assert!(current.allow.is_empty());
+        assert!(current.permissions.is_empty());
+        assert_eq!(current.settings_raw, None);
         assert!(current.mcp.is_empty());
     }
 
@@ -179,7 +214,7 @@ mod tests {
         fs::create_dir(home.path().join(".claude")).unwrap();
         fs::write(
             home.path().join(".claude/settings.json"),
-            r#"{ "permissions": { "allow": ["Read"], "deny": ["Bash(rm:*)"] }, "theme": "dark" }"#,
+            r#"{ "permissions": { "allow": ["Read"], "ask": ["Edit"], "deny": ["Bash(rm:*)"] }, "theme": "dark" }"#,
         )
         .unwrap();
         fs::write(
@@ -194,8 +229,11 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(current.allow, ["Read"]);
-        assert_eq!(current.deny, ["Bash(rm:*)"]);
+        assert_eq!(current.permissions.allow, ["Read"]);
+        assert_eq!(current.permissions.ask, ["Edit"]);
+        assert_eq!(current.permissions.deny, ["Bash(rm:*)"]);
+        assert_eq!(current.settings["theme"], "dark");
+        assert!(current.settings_raw.is_some());
         assert!(current.mcp.contains_key("engram"));
     }
 
@@ -226,5 +264,22 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("permissions.allow"), "{err}");
+    }
+
+    #[test]
+    fn permissions_must_be_an_object() {
+        let home = TempDir::new().unwrap();
+        fs::create_dir(home.path().join(".claude")).unwrap();
+        fs::write(
+            home.path().join(".claude/settings.json"),
+            r#"{ "permissions": "all" }"#,
+        )
+        .unwrap();
+        let err = read(
+            &ClaudePaths::resolve(home.path(), None),
+            &home.path().join("state"),
+        )
+        .unwrap_err();
+        assert!(err.contains("permissions is not an object"), "{err}");
     }
 }

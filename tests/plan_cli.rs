@@ -103,7 +103,9 @@ fn plans_the_example_against_an_existing_setup() {
         "permissions → ",
         "+ allow Bash(cargo test:*)",
         "= allow Bash(git status)",
+        "+ ask Bash(git push:*)",
         "+ deny Read(./.env)",
+        "! settings.json is not laid out the way Claude Code writes it",
         "1 not declared in tequio.toml, left alone",
         "~ context7 (local: npx): args changed",
         "+ docs (http: https://mcp.example.com/mcp)",
@@ -114,7 +116,7 @@ fn plans_the_example_against_an_existing_setup() {
         "+ /sdd-approve",
         "+ /sdd-cancel",
         "flow → not managed by this version yet (enforce)",
-        "7 to add, 1 to change, 0 to remove, 1 unchanged.",
+        "8 to add, 1 to change, 0 to remove, 1 unchanged.",
     ] {
         assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
     }
@@ -146,7 +148,7 @@ fn plan_works_without_any_claude_code_files() {
         .unwrap();
 
     assert!(output.status.success(), "{}", stderr(&output));
-    assert!(stdout(&output).contains("9 to add, 0 to change, 0 to remove, 0 unchanged"));
+    assert!(stdout(&output).contains("10 to add, 0 to change, 0 to remove, 0 unchanged"));
     assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
 }
 

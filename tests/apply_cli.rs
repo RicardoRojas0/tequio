@@ -244,15 +244,12 @@ fn other_components_are_reported_as_not_applied() {
     let home = Home::new();
 
     let output = home.apply(
-        "version = 1\n[persona]\nenabled = true\n[permissions]\nallow = [\"Edit\"]\n[skills]\ninstall = [\"sdd\"]\n",
+        "version = 1\n[persona]\nenabled = true\n[mcp.a]\ncommand = \"a\"\n[skills]\ninstall = [\"sdd\"]\n",
     );
 
     assert!(succeeded(&output));
-    assert!(stdout(&output).contains("Not applied by this version yet: permissions."));
-    assert_eq!(
-        home.read(".claude/settings.json"),
-        r#"{ "permissions": { "allow": ["Read"] } }"#
-    );
+    assert!(stdout(&output).contains("Not applied by this version yet: mcp."));
+    assert_eq!(home.read(".claude.json"), r#"{ "mcpServers": {} }"#);
 }
 
 #[test]
@@ -461,4 +458,141 @@ fn sections_left_out_of_the_file_are_not_touched() {
     assert_eq!(home.read(".claude/CLAUDE.md"), claude_md);
     assert_eq!(home.tree(".claude/skills"), skills);
     assert_eq!(home.backups().len(), 1);
+}
+
+/// Laid out the way Claude Code writes it, with keys in no sorted order.
+const SETTINGS: &str = "{\n  \"theme\": \"dark\",\n  \"permissions\": {\n    \"allow\": [\n      \"Read\",\n      \"mcp__engram__mem_save\"\n    ],\n    \"defaultMode\": \"default\"\n  },\n  \"hooks\": {}\n}\n";
+const RULES: &str = "version = 1\n[permissions]\nallow = [\"Read\", \"Edit\"]\nask = [\"Bash(git push:*)\"]\ndeny = [\"Read(./.env)\"]\n";
+
+#[test]
+fn apply_adds_rules_and_keeps_the_rest_of_settings_json() {
+    let home = Home::new();
+    home.write(".claude/settings.json", SETTINGS);
+
+    let applied = home.apply(RULES);
+
+    assert!(succeeded(&applied), "{}", stderr(&applied));
+    let text = stdout(&applied);
+    assert!(text.contains("= allow Read"), "{text}");
+    assert!(text.contains("+ allow Edit"), "{text}");
+    assert!(text.contains("+ ask Bash(git push:*)"), "{text}");
+    assert!(
+        text.contains("1 not declared in tequio.toml, left alone"),
+        "{text}"
+    );
+    assert!(!text.contains("! settings.json"), "{text}");
+    assert_eq!(
+        home.read(".claude/settings.json"),
+        SETTINGS.replace(
+            "      \"mcp__engram__mem_save\"\n    ],\n",
+            "      \"mcp__engram__mem_save\",\n      \"Edit\"\n    ],\n"
+        )
+        .replace(
+            "    \"defaultMode\": \"default\"\n",
+            "    \"defaultMode\": \"default\",\n    \"ask\": [\n      \"Bash(git push:*)\"\n    ],\n    \"deny\": [\n      \"Read(./.env)\"\n    ]\n"
+        )
+    );
+
+    let again = home.apply(RULES);
+    assert!(
+        stdout(&again).contains("Nothing to apply."),
+        "{}",
+        stdout(&again)
+    );
+
+    assert!(succeeded(&home.restore(&[])));
+    assert_eq!(home.read(".claude/settings.json"), SETTINGS);
+    assert!(!home.file(".local/state/tequio/installed.json").exists());
+}
+
+#[test]
+fn emptying_a_list_removes_only_the_rules_tequio_added() {
+    let home = Home::new();
+    home.write(".claude/settings.json", SETTINGS);
+    assert!(succeeded(&home.apply(RULES)));
+
+    let output = home.apply("version = 1\n[permissions]\nallow = [\"Read\"]\n");
+
+    assert!(succeeded(&output), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("- allow Edit"), "{text}");
+    assert!(text.contains("- ask Bash(git push:*)"), "{text}");
+    assert!(text.contains("- deny Read(./.env)"), "{text}");
+    assert_eq!(home.read(".claude/settings.json"), SETTINGS);
+    let ledger = home.read(".local/state/tequio/installed.json");
+    assert!(!ledger.contains("permissions"), "{ledger}");
+}
+
+#[test]
+fn permissions_left_out_of_the_file_are_not_touched() {
+    let home = Home::new();
+    home.write(".claude/settings.json", SETTINGS);
+    assert!(succeeded(&home.apply(RULES)));
+    let settings = home.read(".claude/settings.json");
+
+    let output = home.apply(NOTHING);
+
+    let text = stdout(&output);
+    assert!(
+        text.contains("permissions → not in tequio.toml, left as is (installed by tequio: allow Edit, ask Bash(git push:*), deny Read(./.env))"),
+        "{text}"
+    );
+    assert!(text.contains("Nothing to apply."), "{text}");
+    assert_eq!(home.read(".claude/settings.json"), settings);
+}
+
+#[test]
+fn a_rule_the_user_put_in_another_list_stops_the_apply() {
+    let home = Home::new();
+    home.write(
+        ".claude/settings.json",
+        r#"{ "permissions": { "deny": ["Edit"] } }"#,
+    );
+
+    let output = home.apply("version = 1\n[permissions]\nallow = [\"Edit\"]\n");
+
+    assert!(!succeeded(&output));
+    let text = stdout(&output);
+    assert!(
+        text.contains("✗ allow Edit: settings.json has it in deny"),
+        "{text}"
+    );
+    assert_eq!(
+        home.read(".claude/settings.json"),
+        r#"{ "permissions": { "deny": ["Edit"] } }"#
+    );
+    assert!(home.backups().is_empty());
+}
+
+#[test]
+fn a_settings_file_laid_out_differently_gets_a_warning() {
+    let home = Home::new();
+
+    let output = home.apply(RULES);
+
+    assert!(succeeded(&output), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(
+        text.contains("! settings.json is not laid out the way Claude Code writes it"),
+        "{text}"
+    );
+    assert!(home.read(".claude/settings.json").starts_with(
+        "{\n  \"permissions\": {\n    \"allow\": [\n      \"Read\",\n      \"Edit\"\n"
+    ));
+}
+
+#[test]
+fn a_missing_settings_file_is_created_and_restore_removes_it() {
+    let home = Home::new();
+    fs::remove_file(home.file(".claude/settings.json")).unwrap();
+
+    assert!(succeeded(&home.apply(RULES)));
+    assert!(
+        home.read(".claude/settings.json")
+            .contains("Bash(git push:*)")
+    );
+
+    assert!(succeeded(&home.restore(&[])));
+    assert!(!home.file(".claude/settings.json").exists());
+    assert!(home.file(".claude").exists());
 }

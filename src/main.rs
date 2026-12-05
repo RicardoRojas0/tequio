@@ -4,6 +4,7 @@ mod config;
 mod doctor;
 mod flow;
 mod ledger;
+mod permissions;
 mod persona;
 mod plan;
 mod skills;
@@ -32,7 +33,7 @@ enum Command {
         #[arg(long)]
         config: Option<PathBuf>,
     },
-    /// Apply tequio.toml to Claude Code, after a backup (only the persona in this version)
+    /// Apply tequio.toml to Claude Code, after a backup
     Apply {
         /// The configuration file [default: ~/.config/tequio/tequio.toml]
         #[arg(long)]

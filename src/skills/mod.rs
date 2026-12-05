@@ -180,6 +180,7 @@ mod tests {
                 .iter()
                 .map(|(name, text)| (name.to_string(), sha256(text)))
                 .collect(),
+            ..Owned::default()
         }
     }
 

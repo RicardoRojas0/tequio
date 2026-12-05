@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use crate::apply::FileChange;
 use crate::config::{Config, McpServer, Transport};
+use crate::permissions;
 use crate::persona::{self, Outcome};
 use crate::skills;
 use current::Current;
@@ -30,7 +31,7 @@ pub enum Action {
 }
 
 /// The components `tequio apply` writes in this version.
-const APPLIED: [&str; 2] = ["persona", "skills"];
+const APPLIED: [&str; 3] = ["permissions", "persona", "skills"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
@@ -48,6 +49,8 @@ pub enum Section {
         items: Vec<Item>,
         /// Entries in the file that tequio.toml does not declare.
         left_alone: usize,
+        /// Worth knowing before applying; does not stop `apply`.
+        warnings: Vec<String>,
     },
     /// Declared, but this version of tequio does not manage it yet.
     Pending {
@@ -95,8 +98,8 @@ pub struct Plan {
 pub fn build(config: &Config, current: &Current) -> Plan {
     let mut sections = Vec::new();
 
-    if !config.permissions.allow.is_empty() || !config.permissions.deny.is_empty() {
-        sections.push(permissions(config, current));
+    if let Some(section) = permissions_section(config, current) {
+        sections.push(section);
     }
     if !config.mcp.is_empty() {
         sections.push(mcp(&config.mcp, current));
@@ -119,6 +122,20 @@ pub fn build(config: &Config, current: &Current) -> Plan {
 /// What `tequio apply` writes: the components in `APPLIED` that change.
 pub fn file_changes(config: &Config, current: &Current) -> Vec<FileChange> {
     let mut changes = Vec::new();
+    let mut owned = current.ledger.owned(&current.ledger_key);
+    if let Some(plan) = permissions_plan(config, current) {
+        if let Some(after) =
+            permissions::edit_settings(&current.settings, &current.permissions, &plan.after)
+        {
+            changes.push(FileChange {
+                path: current.settings_path.clone(),
+                before: current.settings_raw.clone(),
+                after: Some(after),
+                prune_parent: false,
+            });
+        }
+        owned.permissions = plan.owned;
+    }
     if let Some(declared) = &config.persona
         && let Ok(Some(persona::Edit {
             content: Some(content),
@@ -132,9 +149,24 @@ pub fn file_changes(config: &Config, current: &Current) -> Vec<FileChange> {
             prune_parent: false,
         });
     }
-    let Some(skills) = skills_plan(config, current) else {
-        return changes;
-    };
+    if let Some(skills) = skills_plan(config, current) {
+        changes.extend(skill_changes(current, &skills));
+        owned.skills = skills.owned.skills;
+    }
+    if owned != current.ledger.owned(&current.ledger_key) {
+        let ledger = current.ledger.with(&current.ledger_key, owned);
+        changes.push(FileChange {
+            path: current.ledger_path.clone(),
+            before: current.ledger_raw.clone(),
+            after: Some(ledger.to_bytes()),
+            prune_parent: false,
+        });
+    }
+    changes
+}
+
+fn skill_changes(current: &Current, skills: &skills::Plan) -> Vec<FileChange> {
+    let mut changes = Vec::new();
     for step in &skills.steps {
         if matches!(
             step.outcome,
@@ -153,16 +185,17 @@ pub fn file_changes(config: &Config, current: &Current) -> Vec<FileChange> {
             });
         }
     }
-    if skills.owned != current.ledger.owned(&current.ledger_key) {
-        let ledger = current.ledger.with(&current.ledger_key, skills.owned);
-        changes.push(FileChange {
-            path: current.ledger_path.clone(),
-            before: current.ledger_raw.clone(),
-            after: Some(ledger.to_bytes()),
-            prune_parent: false,
-        });
-    }
     changes
+}
+
+/// `None` when tequio.toml has no `[permissions]`: then nothing changes.
+fn permissions_plan(config: &Config, current: &Current) -> Option<permissions::Plan> {
+    let declared = config.permissions.as_ref()?;
+    Some(permissions::plan(
+        &declared.rules(),
+        &current.permissions,
+        &current.ledger.owned(&current.ledger_key).permissions,
+    ))
 }
 
 /// `None` when tequio.toml has no `[skills]`: then nothing changes.
@@ -221,6 +254,7 @@ fn skills_section(config: &Config, current: &Current) -> Option<Section> {
         target: current.skills_dir.clone(),
         items,
         left_alone,
+        warnings: Vec::new(),
     })
 }
 
@@ -253,6 +287,7 @@ fn persona_section(config: &Config, current: &Current) -> Option<Section> {
                 note: None,
             }],
             left_alone: 0,
+            warnings: Vec::new(),
         }),
         Err(broken) => Some(Section::Blocked {
             name: "persona",
@@ -262,42 +297,66 @@ fn persona_section(config: &Config, current: &Current) -> Option<Section> {
     }
 }
 
-fn permissions(config: &Config, current: &Current) -> Section {
-    let mut items = Vec::new();
-    for (list, declared, existing) in [
-        ("allow", &config.permissions.allow, &current.allow),
-        ("deny", &config.permissions.deny, &current.deny),
-    ] {
-        for rule in declared {
-            let action = if existing.contains(rule) {
-                Action::Keep
-            } else {
-                Action::Add
-            };
-            let note = (list == "allow" && action == Action::Add && current.deny.contains(rule))
-                .then(|| "settings.json already denies it, and deny wins".to_string());
-            items.push(Item {
-                action,
-                label: format!("{list} {rule}"),
-                note,
-            });
-        }
-    }
-    let declared = |rule: &String| {
-        config.permissions.allow.contains(rule) || config.permissions.deny.contains(rule)
+fn permissions_section(config: &Config, current: &Current) -> Option<Section> {
+    let Some(plan) = permissions_plan(config, current) else {
+        let owned = current.ledger.owned(&current.ledger_key).permissions;
+        let installed: Vec<String> = owned
+            .iter()
+            .filter(|(list, rule)| current.permissions.contains(*list, rule))
+            .map(|(list, rule)| format!("{} {rule}", list.name()))
+            .collect();
+        return (!installed.is_empty()).then(|| Section::Unmanaged {
+            name: "permissions",
+            installed: installed.join(", "),
+        });
     };
-    let left_alone = current
-        .allow
+    if plan.steps.is_empty() {
+        return None;
+    }
+    let items = plan
+        .steps
         .iter()
-        .chain(&current.deny)
-        .filter(|rule| !declared(rule))
+        .map(|step| Item {
+            action: match &step.outcome {
+                permissions::Outcome::Add => Action::Add,
+                permissions::Outcome::Keep => Action::Keep,
+                permissions::Outcome::Remove => Action::Remove,
+                permissions::Outcome::Conflict(reason) => Action::Conflict(reason.clone()),
+            },
+            label: format!("{} {}", step.list.name(), step.rule),
+            note: step.note.clone(),
+        })
+        .collect();
+    let left_alone = current
+        .permissions
+        .iter()
+        .filter(|(list, rule)| {
+            !plan
+                .steps
+                .iter()
+                .any(|step| step.list == *list && &step.rule == *rule)
+        })
         .count();
-    Section::Compared {
+    let mut warnings = Vec::new();
+    let rewritten = current.settings_raw.as_ref().is_some_and(|raw| {
+        *raw != permissions::to_bytes(&current.settings)
+            && permissions::edit_settings(&current.settings, &current.permissions, &plan.after)
+                .is_some()
+    });
+    if rewritten {
+        warnings.push(
+            "settings.json is not laid out the way Claude Code writes it; \
+             tequio will rewrite it with two-space indents, keeping every value"
+                .to_string(),
+        );
+    }
+    Some(Section::Compared {
         name: "permissions",
         target: current.settings_path.clone(),
         items,
         left_alone,
-    }
+        warnings,
+    })
 }
 
 fn mcp(declared: &BTreeMap<String, McpServer>, current: &Current) -> Section {
@@ -330,6 +389,7 @@ fn mcp(declared: &BTreeMap<String, McpServer>, current: &Current) -> Section {
         target: current.mcp_path.clone(),
         items,
         left_alone,
+        warnings: Vec::new(),
     }
 }
 
@@ -516,6 +576,7 @@ impl fmt::Display for Plan {
                     target,
                     items,
                     left_alone,
+                    warnings,
                 } => {
                     writeln!(f, "{name} → {}", target.display())?;
                     for item in items {
@@ -536,6 +597,9 @@ impl fmt::Display for Plan {
                     }
                     if *left_alone > 0 {
                         writeln!(f, "  {left_alone} not declared in tequio.toml, left alone")?;
+                    }
+                    for warning in warnings {
+                        writeln!(f, "  ! {warning}")?;
                     }
                 }
                 Section::Pending { name, declared } => {
@@ -585,8 +649,11 @@ mod tests {
     fn current(allow: &[&str], deny: &[&str], mcp: Value) -> Current {
         Current {
             settings_path: "/home/u/.claude/settings.json".into(),
-            allow: allow.iter().map(|rule| rule.to_string()).collect(),
-            deny: deny.iter().map(|rule| rule.to_string()).collect(),
+            permissions: permissions::Rules {
+                allow: allow.iter().map(|rule| rule.to_string()).collect(),
+                deny: deny.iter().map(|rule| rule.to_string()).collect(),
+                ..permissions::Rules::default()
+            },
             mcp_path: "/home/u/.claude.json".into(),
             mcp: mcp.as_object().unwrap().clone().into_iter().collect(),
             claude_md_path: "/home/u/.claude/CLAUDE.md".into(),
@@ -661,14 +728,88 @@ mod tests {
     }
 
     #[test]
-    fn allowing_a_denied_rule_is_flagged() {
+    fn allowing_a_rule_the_user_denies_is_a_conflict() {
         let plan = build(
             &config("version = 1\n[permissions]\nallow = [\"Bash(rm:*)\"]"),
             &current(&[], &["Bash(rm:*)"], json!({})),
         );
-        let item = &items(&plan, "permissions")[0];
-        assert_eq!(item.action, Action::Add);
-        assert!(item.note.as_ref().unwrap().contains("deny wins"));
+        assert!(plan.is_blocked());
+        assert!(
+            plan.to_string()
+                .contains("  ✗ allow Bash(rm:*): settings.json has it in deny"),
+            "{plan}"
+        );
+    }
+
+    #[test]
+    fn permissions_are_written_and_recorded() {
+        let config = config(
+            "version = 1\n[permissions]\nask = [\"Bash(git push:*)\"]\ndeny = [\"Read(./.env)\"]",
+        );
+        let mut current = current(&["Read"], &[], json!({}));
+        current.settings =
+            serde_json::from_str(r#"{"theme":"dark","permissions":{"allow":["Read"]}}"#).unwrap();
+        current.settings_raw = Some(b"{}".to_vec());
+
+        let plan = build(&config, &current);
+        assert!(plan.not_applied().is_empty());
+        assert!(
+            plan.to_string()
+                .contains("  ! settings.json is not laid out"),
+            "{plan}"
+        );
+
+        let changes = file_changes(&config, &current);
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].path, Path::new("/home/u/.claude/settings.json"));
+        assert_eq!(changes[0].before.as_deref(), Some(b"{}".as_slice()));
+        let settings = String::from_utf8(changes[0].after.clone().unwrap()).unwrap();
+        assert!(
+            settings.starts_with("{\n  \"theme\": \"dark\",\n"),
+            "{settings}"
+        );
+        assert!(
+            settings.contains("\"ask\": [\n      \"Bash(git push:*)\"\n    ]"),
+            "{settings}"
+        );
+        let ledger = String::from_utf8(changes[1].after.clone().unwrap()).unwrap();
+        assert!(ledger.contains("Read(./.env)"), "{ledger}");
+        assert!(!ledger.contains("\"Read\""), "{ledger}");
+    }
+
+    #[test]
+    fn permissions_left_out_of_the_file_are_left_as_is() {
+        let mut current = current(&["Read", "Edit"], &[], json!({}));
+        current.ledger = crate::ledger::Ledger::default().with(
+            "/home/u/.claude",
+            crate::ledger::Owned {
+                permissions: permissions::Rules {
+                    allow: vec!["Edit".into()],
+                    ..permissions::Rules::default()
+                },
+                ..crate::ledger::Owned::default()
+            },
+        );
+
+        let left_out = config("version = 1");
+        assert_eq!(
+            build(&left_out, &current).sections,
+            [Section::Unmanaged {
+                name: "permissions",
+                installed: "allow Edit".into()
+            }]
+        );
+        assert!(file_changes(&left_out, &current).is_empty());
+
+        let emptied = config("version = 1\n[permissions]\nallow = []");
+        assert_eq!(
+            actions(&build(&emptied, &current), "permissions"),
+            [("allow Edit".to_string(), Action::Remove)]
+        );
+        let changes = file_changes(&emptied, &current);
+        let settings = String::from_utf8(changes[0].after.clone().unwrap()).unwrap();
+        assert!(settings.contains("\"Read\""), "{settings}");
+        assert!(!settings.contains("\"Edit\""), "{settings}");
     }
 
     #[test]
@@ -971,14 +1112,14 @@ mod tests {
     }
 
     #[test]
-    fn permissions_and_mcp_are_not_applied_yet() {
+    fn mcp_is_not_applied_yet() {
         let plan = build(
             &config(
                 "version = 1\n[permissions]\nallow = [\"Read\", \"Edit\"]\n[mcp.a]\ncommand = \"a\"",
             ),
-            &current(&["Read"], &[], json!({ "a": { "command": "a" } })),
+            &current(&["Read"], &[], json!({ "a": { "command": "b" } })),
         );
-        assert_eq!(plan.not_applied(), ["permissions"]);
+        assert_eq!(plan.not_applied(), ["mcp"]);
     }
 
     #[test]

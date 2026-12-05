@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::permissions::Rules;
+
 const FILE: &str = "installed.json";
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,11 +25,14 @@ pub struct Owned {
     /// Skill name → sha256 of the SKILL.md tequio wrote.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub skills: BTreeMap<String, String>,
+    /// The permission rules tequio added to settings.json.
+    #[serde(default, skip_serializing_if = "Rules::is_empty")]
+    pub permissions: Rules,
 }
 
 impl Owned {
     fn is_empty(&self) -> bool {
-        self.skills.is_empty()
+        self.skills.is_empty() && self.permissions.is_empty()
     }
 }
 
@@ -83,11 +88,23 @@ mod tests {
     fn round_trips_and_drops_empty_entries() {
         let mut skills = BTreeMap::new();
         skills.insert("sdd".to_string(), "abc".to_string());
-        let ledger = Ledger::default().with("/cfg", Owned { skills });
+        let permissions = Rules {
+            deny: vec!["Bash(rm:*)".into()],
+            ..Rules::default()
+        };
+        let ledger = Ledger::default().with(
+            "/cfg",
+            Owned {
+                skills,
+                permissions,
+            },
+        );
 
         let text = String::from_utf8(ledger.to_bytes()).unwrap();
         assert_eq!(Ledger::parse(&text, Path::new("x")).unwrap(), ledger);
         assert_eq!(ledger.owned("/cfg").skills["sdd"], "abc");
+        assert!(text.contains("\"deny\""), "{text}");
+        assert!(!text.contains("\"allow\""), "{text}");
         assert_eq!(ledger.owned("/other"), Owned::default());
 
         assert_eq!(ledger.with("/cfg", Owned::default()), Ledger::default());

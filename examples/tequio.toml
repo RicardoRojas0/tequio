@@ -21,12 +21,18 @@ enabled = true
 [skills]
 install = ["sdd"]
 
-# Permission rules for ~/.claude/settings.json, in Claude Code's syntax.
-# Claude Code checks deny before allow, so a rule cannot be in both lists.
+# Permission rules for ~/.claude/settings.json, in Claude Code's syntax:
+# `Tool` or `Tool(specifier)`. Claude Code checks deny, then ask, then allow,
+# and the first match decides, so a rule goes in one list only. Rules already
+# in settings.json stay yours: tequio never removes them. It removes the rules
+# it added once you take them off here; a list left out counts as empty.
 [permissions]
 allow = [
   "Bash(cargo test:*)",
   "Bash(git status)",
+]
+ask = [
+  "Bash(git push:*)",
 ]
 deny = [
   "Read(./.env)",
