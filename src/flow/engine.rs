@@ -125,9 +125,10 @@ pub fn on_tool(state: &State, call: &ToolCall, workspace: &impl Workspace) -> St
         ),
         (State::Specifying { .. }, ToolCall::Bash(command)) if !bash::is_read_only(command) => {
             Reply::Block(
-                "tequio: phase SPECIFYING, Bash may only run read-only commands (ls, cat, grep, \
-                 rg, find, git log/diff/status...) without redirections or $ expansions. Use \
-                 Read, Grep or Glob instead, or ask the user to approve SPEC.md with /sdd-aprobar."
+                "tequio: phase SPECIFYING, Bash may only run read-only programs (ls, cat, grep, \
+                 rg, find, git log/diff/status...), with no redirection to a file, no $ \
+                 expansion and no subshell; 2>/dev/null and 2>&1 are fine. Use Read, Grep or \
+                 Glob instead, or ask the user to approve SPEC.md with /sdd-aprobar."
                     .into(),
             )
         }
@@ -149,8 +150,9 @@ pub fn on_tool(state: &State, call: &ToolCall, workspace: &impl Workspace) -> St
     Step { reply, next: state }
 }
 
-/// The model tries to finish.
-pub fn on_stop(state: &State, workspace: &impl Workspace) -> Step {
+/// The model tries to finish. `continued` is Claude Code's `stop_hook_active`:
+/// the model is already continuing because a Stop hook blocked it.
+pub fn on_stop(state: &State, continued: bool, workspace: &impl Workspace) -> Step {
     let state = check_approval(state, workspace);
     match &state {
         State::Building {
@@ -167,16 +169,18 @@ pub fn on_stop(state: &State, workspace: &impl Workspace) -> Step {
             );
             stay(&state, Reply::Block(reason))
         }
+        // Blocks once so the model reports it: the rules of this phase may not
+        // let it revert the files, and /sdd-aprobar stays closed anyway.
         State::Specifying { baseline } => match changed_since(baseline, workspace) {
-            Some(files) => {
+            Some(files) if !continued => {
                 let reason = format!(
                     "tequio: phase SPECIFYING, but files other than SPEC.md changed: {files}. \
-                     Revert them before finishing: the user has not approved SPEC.md yet. If \
-                     the user changed them, ask them to run /sdd again to accept the changes."
+                     If you changed them, revert them. Otherwise tell the user: they can revert \
+                     them or run /sdd again to accept them. /sdd-aprobar stays blocked until then."
                 );
                 stay(&state, Reply::Block(reason))
             }
-            None => stay(&state, Reply::Allow),
+            _ => stay(&state, Reply::Allow),
         },
         State::Idle => stay(&state, Reply::Allow),
     }
@@ -646,7 +650,7 @@ mod tests {
     fn stopping_outside_building_runs_nothing() {
         for state in [State::Idle, specifying()] {
             let workspace = ws(Some(SPEC));
-            let step = on_stop(&state, &workspace);
+            let step = on_stop(&state, false, &workspace);
             assert_eq!(step, stay(&state, Reply::Allow));
             assert!(workspace.ran.borrow().is_empty());
         }
@@ -654,13 +658,13 @@ mod tests {
 
     #[test]
     fn passing_verification_finishes_the_flow() {
-        let step = on_stop(&building(), &ws(Some(SPEC)));
+        let step = on_stop(&building(), false, &ws(Some(SPEC)));
         assert_eq!(step, stay(&State::Idle, Reply::Allow));
     }
 
     #[test]
     fn failing_verification_blocks_with_its_output() {
-        let step = on_stop(&building(), &ws(Some(SPEC)).failing());
+        let step = on_stop(&building(), false, &ws(Some(SPEC)).failing());
         assert_eq!(step.next, building());
         let Reply::Block(reason) = step.reply else {
             panic!("expected a block");
@@ -672,14 +676,14 @@ mod tests {
     #[test]
     fn verification_runs_the_approved_command() {
         let workspace = ws(Some(SPEC));
-        on_stop(&building(), &workspace);
+        on_stop(&building(), false, &workspace);
         assert_eq!(*workspace.ran.borrow(), ["cargo test"]);
     }
 
     #[test]
     fn stopping_with_a_changed_spec_skips_verification_and_withdraws_approval() {
         let workspace = ws(Some("# Changed\n"));
-        let step = on_stop(&building(), &workspace);
+        let step = on_stop(&building(), false, &workspace);
         assert_eq!(step, stay(&specifying(), Reply::Allow));
         assert!(workspace.ran.borrow().is_empty());
     }
@@ -687,7 +691,7 @@ mod tests {
     #[test]
     fn stopping_after_other_files_changed_while_specifying_is_blocked() {
         let workspace = ws(Some(SPEC)).changed("hello.txt", "new");
-        let step = on_stop(&specifying(), &workspace);
+        let step = on_stop(&specifying(), false, &workspace);
         assert_eq!(step.next, specifying());
         let Reply::Block(reason) = step.reply else {
             panic!("expected a block");
@@ -696,12 +700,25 @@ mod tests {
     }
 
     #[test]
+    fn changes_while_specifying_block_stopping_only_once() {
+        let workspace = ws(Some(SPEC)).changed("hello.txt", "new");
+        let step = on_stop(&specifying(), true, &workspace);
+        assert_eq!(step, stay(&specifying(), Reply::Allow));
+    }
+
+    #[test]
+    fn failing_verification_blocks_every_time() {
+        let step = on_stop(&building(), true, &ws(Some(SPEC)).failing());
+        assert!(is_block(&step.reply));
+    }
+
+    #[test]
     fn changes_present_before_sdd_are_not_blamed() {
         let workspace = ws(Some(SPEC)).changed("draft.rs", "same");
         let state = State::Specifying {
             baseline: workspace.snapshot(),
         };
-        assert_eq!(on_stop(&state, &workspace).reply, Reply::Allow);
+        assert_eq!(on_stop(&state, false, &workspace).reply, Reply::Allow);
     }
 
     #[test]
@@ -710,10 +727,10 @@ mod tests {
         let state = State::Specifying { baseline: before };
 
         let edited = ws(None).changed("draft.rs", "v2");
-        assert!(is_block(&on_stop(&state, &edited).reply));
+        assert!(is_block(&on_stop(&state, false, &edited).reply));
 
         let reverted = ws(None);
-        assert!(is_block(&on_stop(&state, &reverted).reply));
+        assert!(is_block(&on_stop(&state, false, &reverted).reply));
     }
 
     #[test]

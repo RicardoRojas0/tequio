@@ -52,6 +52,8 @@ struct Input {
     tool_name: Option<String>,
     #[serde(default)]
     tool_input: Value,
+    #[serde(default)]
+    stop_hook_active: bool,
 }
 
 /// Handles one hook call. Returns what to print on stdout, if anything.
@@ -92,7 +94,7 @@ pub fn run(
             (step.reply, step.next)
         }
         Event::Stop => {
-            let step = engine::on_stop(&state, &workspace);
+            let step = engine::on_stop(&state, input.stop_hook_active, &workspace);
             (step.reply, step.next)
         }
     };
