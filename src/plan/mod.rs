@@ -11,7 +11,9 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
+use crate::apply::FileChange;
 use crate::config::{Config, McpServer, Transport};
+use crate::persona::{self, Outcome};
 use current::Current;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,8 +21,13 @@ pub enum Action {
     Add,
     /// Present but different; the names of the fields that differ.
     Change(Vec<&'static str>),
+    /// Present, and tequio put it there, but it is no longer declared.
+    Remove,
     Keep,
 }
+
+/// The components `tequio apply` writes in this version.
+const APPLIED: [&str; 1] = ["persona"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
@@ -44,6 +51,30 @@ pub enum Section {
         name: &'static str,
         declared: String,
     },
+    /// tequio cannot work out a safe change; nothing will be written for it.
+    Blocked {
+        name: &'static str,
+        target: PathBuf,
+        reason: String,
+    },
+}
+
+impl Section {
+    fn name(&self) -> &'static str {
+        match self {
+            Section::Compared { name, .. }
+            | Section::Pending { name, .. }
+            | Section::Blocked { name, .. } => name,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Counts {
+    pub add: usize,
+    pub change: usize,
+    pub remove: usize,
+    pub keep: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,11 +91,8 @@ pub fn build(config: &Config, current: &Current) -> Plan {
     if !config.mcp.is_empty() {
         sections.push(mcp(&config.mcp, current));
     }
-    if config.persona.enabled {
-        sections.push(Section::Pending {
-            name: "persona",
-            declared: "enabled".into(),
-        });
+    if let Some(section) = persona_section(config, current) {
+        sections.push(section);
     }
     if !config.skills.install.is_empty() {
         sections.push(Section::Pending {
@@ -79,6 +107,50 @@ pub fn build(config: &Config, current: &Current) -> Plan {
         });
     }
     Plan { sections }
+}
+
+/// What `tequio apply` writes: the components in `APPLIED` that change.
+pub fn file_changes(config: &Config, current: &Current) -> Vec<FileChange> {
+    let mut changes = Vec::new();
+    if let Ok(Some(persona::Edit {
+        content: Some(content),
+        ..
+    })) = persona::edit(current.claude_md.as_deref(), config.persona.enabled)
+    {
+        changes.push(FileChange {
+            path: current.claude_md_path.clone(),
+            before: current.claude_md.clone().map(String::into_bytes),
+            after: content.into_bytes(),
+        });
+    }
+    changes
+}
+
+fn persona_section(config: &Config, current: &Current) -> Option<Section> {
+    let target = current.claude_md_path.clone();
+    match persona::edit(current.claude_md.as_deref(), config.persona.enabled) {
+        Ok(None) => None,
+        Ok(Some(edit)) => Some(Section::Compared {
+            name: "persona",
+            target,
+            items: vec![Item {
+                action: match edit.outcome {
+                    Outcome::Add => Action::Add,
+                    Outcome::Change => Action::Change(vec!["text"]),
+                    Outcome::Keep => Action::Keep,
+                    Outcome::Remove => Action::Remove,
+                },
+                label: "tequio persona block".into(),
+                note: None,
+            }],
+            left_alone: 0,
+        }),
+        Err(broken) => Some(Section::Blocked {
+            name: "persona",
+            target,
+            reason: broken.to_string(),
+        }),
+    }
 }
 
 fn permissions(config: &Config, current: &Current) -> Section {
@@ -281,21 +353,43 @@ fn string_map(value: Option<&Value>) -> Option<BTreeMap<String, String>> {
 }
 
 impl Plan {
-    /// How many items would be added, changed and kept.
-    pub fn counts(&self) -> (usize, usize, usize) {
-        let mut counts = (0, 0, 0);
+    pub fn counts(&self) -> Counts {
+        let mut counts = Counts::default();
         for section in &self.sections {
             if let Section::Compared { items, .. } = section {
                 for item in items {
                     match item.action {
-                        Action::Add => counts.0 += 1,
-                        Action::Change(_) => counts.1 += 1,
-                        Action::Keep => counts.2 += 1,
+                        Action::Add => counts.add += 1,
+                        Action::Change(_) => counts.change += 1,
+                        Action::Remove => counts.remove += 1,
+                        Action::Keep => counts.keep += 1,
                     }
                 }
             }
         }
         counts
+    }
+
+    /// Sections that would change something `tequio apply` does not write yet.
+    pub fn not_applied(&self) -> Vec<&'static str> {
+        self.sections
+            .iter()
+            .filter(|section| !APPLIED.contains(&section.name()))
+            .filter(|section| match section {
+                Section::Compared { items, .. } => {
+                    items.iter().any(|item| item.action != Action::Keep)
+                }
+                Section::Pending { .. } => true,
+                Section::Blocked { .. } => false,
+            })
+            .map(Section::name)
+            .collect()
+    }
+
+    pub fn is_blocked(&self) -> bool {
+        self.sections
+            .iter()
+            .any(|section| matches!(section, Section::Blocked { .. }))
     }
 }
 
@@ -314,8 +408,9 @@ impl fmt::Display for Plan {
                         let (sign, detail) = match &item.action {
                             Action::Add => ("+", String::new()),
                             Action::Change(fields) => {
-                                ("~", format!(": {} differ", fields.join(", ")))
+                                ("~", format!(": {} changed", fields.join(", ")))
                             }
+                            Action::Remove => ("-", String::new()),
                             Action::Keep => ("=", String::new()),
                         };
                         write!(f, "  {sign} {}{detail}", item.label)?;
@@ -331,13 +426,26 @@ impl fmt::Display for Plan {
                 Section::Pending { name, declared } => {
                     writeln!(f, "{name} → not managed by this version yet ({declared})")?;
                 }
+                Section::Blocked {
+                    name,
+                    target,
+                    reason,
+                } => {
+                    writeln!(f, "{name} → {}", target.display())?;
+                    writeln!(f, "  ✗ {reason}")?;
+                }
             }
             writeln!(f)?;
         }
-        let (add, change, keep) = self.counts();
+        let Counts {
+            add,
+            change,
+            remove,
+            keep,
+        } = self.counts();
         write!(
             f,
-            "{add} to add, {change} to change, {keep} unchanged. Nothing was written."
+            "{add} to add, {change} to change, {remove} to remove, {keep} unchanged."
         )
     }
 }
@@ -347,6 +455,7 @@ mod tests {
     use super::*;
     use crate::config;
     use serde_json::json;
+    use std::path::Path;
 
     fn config(text: &str) -> Config {
         config::parse(text).unwrap()
@@ -359,6 +468,8 @@ mod tests {
             deny: deny.iter().map(|rule| rule.to_string()).collect(),
             mcp_path: "/home/u/.claude.json".into(),
             mcp: mcp.as_object().unwrap().clone().into_iter().collect(),
+            claude_md_path: "/home/u/.claude/CLAUDE.md".into(),
+            claude_md: None,
         }
     }
 
@@ -528,18 +639,12 @@ mod tests {
     #[test]
     fn components_not_managed_yet_are_listed_as_pending() {
         let plan = build(
-            &config(
-                "version = 1\n[persona]\nenabled = true\n[skills]\ninstall = [\"sdd\"]\n[flow]\nenforce = true",
-            ),
+            &config("version = 1\n[skills]\ninstall = [\"sdd\"]\n[flow]\nenforce = true"),
             &current(&[], &[], json!({})),
         );
         assert_eq!(
             plan.sections,
             [
-                Section::Pending {
-                    name: "persona",
-                    declared: "enabled".into()
-                },
                 Section::Pending {
                     name: "skills",
                     declared: "sdd".into()
@@ -550,6 +655,81 @@ mod tests {
                 },
             ]
         );
+        assert_eq!(plan.not_applied(), ["skills", "flow"]);
+    }
+
+    fn with_claude_md(text: Option<&str>) -> Current {
+        Current {
+            claude_md: text.map(str::to_string),
+            ..current(&[], &[], json!({}))
+        }
+    }
+
+    const PERSONA_ON: &str = "version = 1\n[persona]\nenabled = true";
+
+    #[test]
+    fn persona_is_added_then_kept() {
+        let config = config(PERSONA_ON);
+        let before = with_claude_md(Some("## Rules\n"));
+
+        let plan = build(&config, &before);
+        assert_eq!(
+            actions(&plan, "persona"),
+            [("tequio persona block".to_string(), Action::Add)]
+        );
+        let changes = file_changes(&config, &before);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].path, Path::new("/home/u/.claude/CLAUDE.md"));
+        assert_eq!(changes[0].before.as_deref(), Some("## Rules\n".as_bytes()));
+
+        let after = with_claude_md(Some(std::str::from_utf8(&changes[0].after).unwrap()));
+        assert_eq!(
+            actions(&build(&config, &after), "persona"),
+            [("tequio persona block".to_string(), Action::Keep)]
+        );
+        assert!(file_changes(&config, &after).is_empty());
+    }
+
+    #[test]
+    fn disabling_the_persona_removes_its_block() {
+        let added = file_changes(&config(PERSONA_ON), &with_claude_md(None));
+        let text = String::from_utf8(added[0].after.clone()).unwrap();
+        let current = with_claude_md(Some(&text));
+
+        let plan = build(&config("version = 1"), &current);
+
+        assert_eq!(
+            actions(&plan, "persona"),
+            [("tequio persona block".to_string(), Action::Remove)]
+        );
+        assert!(plan.to_string().contains("  - tequio persona block"));
+        assert_eq!(plan.counts().remove, 1);
+    }
+
+    #[test]
+    fn broken_markers_block_the_persona() {
+        let current = with_claude_md(Some("<!-- tequio:persona -->\nno end\n"));
+        let config = config(PERSONA_ON);
+
+        let plan = build(&config, &current);
+
+        assert!(plan.is_blocked());
+        assert!(
+            plan.to_string()
+                .contains("✗ expected one start and one end marker")
+        );
+        assert!(file_changes(&config, &current).is_empty());
+    }
+
+    #[test]
+    fn permissions_and_mcp_are_not_applied_yet() {
+        let plan = build(
+            &config(
+                "version = 1\n[permissions]\nallow = [\"Read\", \"Edit\"]\n[mcp.a]\ncommand = \"a\"",
+            ),
+            &current(&["Read"], &[], json!({ "a": { "command": "a" } })),
+        );
+        assert_eq!(plan.not_applied(), ["permissions"]);
     }
 
     #[test]
@@ -558,7 +738,7 @@ mod tests {
         assert!(plan.sections.is_empty());
         assert_eq!(
             plan.to_string(),
-            "0 to add, 0 to change, 0 unchanged. Nothing was written."
+            "0 to add, 0 to change, 0 to remove, 0 unchanged."
         );
     }
 
@@ -575,7 +755,7 @@ mod tests {
              \x20 + allow Edit\n\
              \x20 1 not declared in tequio.toml, left alone\n\
              \n\
-             1 to add, 0 to change, 1 unchanged. Nothing was written."
+             1 to add, 0 to change, 0 to remove, 1 unchanged."
         );
     }
 }

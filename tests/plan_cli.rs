@@ -105,12 +105,13 @@ fn plans_the_example_against_an_existing_setup() {
         "= allow Bash(git status)",
         "+ deny Read(./.env)",
         "1 not declared in tequio.toml, left alone",
-        "~ context7 (local: npx): args differ",
+        "~ context7 (local: npx): args changed",
         "+ docs (http: https://mcp.example.com/mcp)",
-        "persona → not managed by this version yet (enabled)",
+        "persona → ",
+        "+ tequio persona block",
         "skills → not managed by this version yet (sdd)",
         "flow → not managed by this version yet (enforce)",
-        "3 to add, 1 to change, 1 unchanged. Nothing was written.",
+        "4 to add, 1 to change, 0 to remove, 1 unchanged.",
     ] {
         assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
     }
@@ -142,7 +143,7 @@ fn plan_works_without_any_claude_code_files() {
         .unwrap();
 
     assert!(output.status.success(), "{}", stderr(&output));
-    assert!(stdout(&output).contains("5 to add, 0 to change, 0 unchanged"));
+    assert!(stdout(&output).contains("6 to add, 0 to change, 0 to remove, 0 unchanged"));
     assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
 }
 

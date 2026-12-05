@@ -1,10 +1,12 @@
+mod apply;
 mod claude_paths;
 mod config;
 mod doctor;
 mod flow;
+mod persona;
 mod plan;
 
-use std::io::Read;
+use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -28,6 +30,26 @@ enum Command {
         #[arg(long)]
         config: Option<PathBuf>,
     },
+    /// Apply tequio.toml to Claude Code, after a backup (only the persona in this version)
+    Apply {
+        /// The configuration file [default: ~/.config/tequio/tequio.toml]
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Do not ask for confirmation
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Undo the last apply, from its backup
+    Restore {
+        /// The backup to restore [default: the latest one not restored yet]
+        id: Option<String>,
+        /// List the backups instead of restoring
+        #[arg(long, conflicts_with_all = ["id", "force"])]
+        list: bool,
+        /// Overwrite files that changed after tequio wrote them
+        #[arg(long)]
+        force: bool,
+    },
     /// Run the SDD flow for a Claude Code hook event (reads the hook JSON on stdin)
     Hook {
         #[arg(value_enum)]
@@ -39,6 +61,8 @@ fn main() -> ExitCode {
     match Cli::parse().command {
         Command::Doctor => run_doctor(),
         Command::Plan { config } => run_plan(config),
+        Command::Apply { config, yes } => run_apply(config, yes),
+        Command::Restore { id, list, force } => run_restore(id, list, force),
         Command::Hook { event } => run_hook(event),
     }
 }
@@ -66,39 +90,175 @@ fn run_hook(event: flow::hook::Event) -> ExitCode {
     }
 }
 
-fn run_plan(config_path: Option<PathBuf>) -> ExitCode {
+/// What `plan` and `apply` start from: the configuration and Claude Code's files.
+struct Loaded {
+    home: PathBuf,
+    config_path: PathBuf,
+    config: config::Config,
+    current: plan::current::Current,
+}
+
+/// Prints the error and returns `None` when anything cannot be loaded.
+fn load(config_path: Option<PathBuf>) -> Option<Loaded> {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
         eprintln!("✗ HOME is not set");
-        return ExitCode::FAILURE;
+        return None;
     };
     let config_path = config_path.unwrap_or_else(|| {
         let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
         config::default_path(&home, xdg.as_deref())
     });
-
     let config = match config::load(&config_path) {
         Ok(config) => config,
         // A read error already names the file.
         Err(err @ config::ConfigError::Read { .. }) => {
             eprintln!("✗ {err}");
-            return ExitCode::FAILURE;
+            return None;
         }
         Err(err) => {
             eprintln!("✗ {}: {err}", config_path.display());
-            return ExitCode::FAILURE;
+            return None;
         }
     };
     let current = match plan::current::read(&claude_paths(&home)) {
         Ok(current) => current,
         Err(err) => {
             eprintln!("✗ {err}");
-            return ExitCode::FAILURE;
+            return None;
         }
     };
+    Some(Loaded {
+        home,
+        config_path,
+        config,
+        current,
+    })
+}
 
-    println!("✓ {} is valid\n", config_path.display());
-    println!("{}", plan::build(&config, &current));
+fn run_plan(config_path: Option<PathBuf>) -> ExitCode {
+    let Some(loaded) = load(config_path) else {
+        return ExitCode::FAILURE;
+    };
+    println!("✓ {} is valid\n", loaded.config_path.display());
+    println!("{}", plan::build(&loaded.config, &loaded.current));
+    println!("Nothing was written.");
     ExitCode::SUCCESS
+}
+
+fn run_apply(config_path: Option<PathBuf>, yes: bool) -> ExitCode {
+    let Some(loaded) = load(config_path) else {
+        return ExitCode::FAILURE;
+    };
+    let plan = plan::build(&loaded.config, &loaded.current);
+    println!("✓ {} is valid\n", loaded.config_path.display());
+    println!("{plan}\n");
+    let not_applied = plan.not_applied();
+    if !not_applied.is_empty() {
+        println!(
+            "Not applied by this version yet: {}.",
+            not_applied.join(", ")
+        );
+    }
+    if plan.is_blocked() {
+        eprintln!("✗ fix the problems marked ✗ above; nothing was written");
+        return ExitCode::FAILURE;
+    }
+
+    let changes = plan::file_changes(&loaded.config, &loaded.current);
+    if changes.is_empty() {
+        println!("Nothing to apply.");
+        return ExitCode::SUCCESS;
+    }
+    if !yes {
+        if !std::io::stdin().is_terminal() {
+            eprintln!(
+                "✗ refusing to write without confirmation: run it in a terminal or pass --yes"
+            );
+            return ExitCode::FAILURE;
+        }
+        print!(
+            "Write {} file(s)? A backup is taken first. [y/N] ",
+            changes.len()
+        );
+        let _ = std::io::stdout().flush();
+        let mut answer = String::new();
+        let _ = std::io::stdin().lock().read_line(&mut answer);
+        if !matches!(answer.trim().to_lowercase().as_str(), "y" | "yes") {
+            println!("Cancelled. Nothing was written.");
+            return ExitCode::SUCCESS;
+        }
+    }
+
+    let backups = backups_dir(&loaded.home);
+    match apply::write_all(&changes, &backups, std::time::SystemTime::now()) {
+        Ok(backup) => {
+            for change in &changes {
+                println!("✓ wrote {}", change.path.display());
+            }
+            println!("  backup: {}", backup.display());
+            println!("  undo with: tequio restore");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("✗ {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_restore(id: Option<String>, list: bool, force: bool) -> ExitCode {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        eprintln!("✗ HOME is not set");
+        return ExitCode::FAILURE;
+    };
+    let backups = backups_dir(&home);
+    if list {
+        return match apply::list(&backups) {
+            Ok(all) if all.is_empty() => {
+                println!("No backups in {}.", backups.display());
+                ExitCode::SUCCESS
+            }
+            Ok(all) => {
+                for backup in all {
+                    let status = if backup.restored {
+                        "restored"
+                    } else {
+                        "applied"
+                    };
+                    let files: Vec<String> = backup
+                        .files
+                        .iter()
+                        .map(|path| path.display().to_string())
+                        .collect();
+                    println!("{}  {status:<8}  {}", backup.id, files.join(", "));
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("✗ {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    match apply::restore(&backups, id.as_deref(), force) {
+        Ok(backup) => {
+            for path in &backup.files {
+                println!("✓ restored {}", path.display());
+            }
+            println!("  from backup {}", backup.id);
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("✗ {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Where backups go, following `XDG_STATE_HOME`.
+fn backups_dir(home: &Path) -> PathBuf {
+    let state = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from);
+    apply::backups_dir(home, state.as_deref())
 }
 
 /// Claude Code's files, following `CLAUDE_CONFIG_DIR` like Claude Code does.

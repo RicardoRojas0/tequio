@@ -19,6 +19,10 @@ pub struct Current {
     /// `.claude.json`, where Claude Code keeps user-scope MCP servers.
     pub mcp_path: PathBuf,
     pub mcp: BTreeMap<String, Value>,
+    /// `CLAUDE.md` in Claude Code's config directory.
+    pub claude_md_path: PathBuf,
+    /// Its content, or `None` if it does not exist.
+    pub claude_md: Option<String>,
 }
 
 pub fn read(paths: &ClaudePaths) -> Result<Current, String> {
@@ -42,12 +46,21 @@ pub fn read(paths: &ClaudePaths) -> Result<Current, String> {
         }
     };
 
+    let claude_md_path = paths.config_dir.join("CLAUDE.md");
+    let claude_md = match fs::read_to_string(&claude_md_path) {
+        Ok(text) => Some(text),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(format!("cannot read {}: {err}", claude_md_path.display())),
+    };
+
     Ok(Current {
         settings_path,
         allow,
         deny,
         mcp_path,
         mcp,
+        claude_md_path,
+        claude_md,
     })
 }
 
