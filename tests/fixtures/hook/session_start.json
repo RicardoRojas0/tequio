@@ -1,1 +1,7 @@
-{ "session_id": "abc123", "transcript_path": "/home/user/.claude/projects/example/abc123.jsonl", "cwd": "__CWD__", "permission_mode": "default", "hook_event_name": "SessionStart", "source": "startup" }
+{
+  "session_id": "50f8eefd-5a2b-4978-9898-9dee2d411472",
+  "transcript_path": "/home/user/.claude/projects/-home-user-project/50f8eefd-5a2b-4978-9898-9dee2d411472.jsonl",
+  "cwd": "__CWD__",
+  "hook_event_name": "SessionStart",
+  "source": "startup"
+}

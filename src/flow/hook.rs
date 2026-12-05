@@ -19,6 +19,8 @@ use super::state::State;
 const SPEC_FILE: &str = "SPEC.md";
 const STATE_DIR: &str = ".tequio";
 const STATE_FILE: &str = "state.json";
+// The hooks docs do not document the Skill and NotebookEdit inputs; `skill` and
+// `notebook_path` were observed in Claude Code 2.1.337 (see tests/fixtures/hook/).
 const EDIT_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
 const PATH_FIELDS: [&str; 2] = ["file_path", "notebook_path"];
 

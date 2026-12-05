@@ -1,1 +1,15 @@
-{ "session_id": "abc123", "transcript_path": "/home/user/.claude/projects/example/abc123.jsonl", "cwd": "__CWD__", "permission_mode": "default", "hook_event_name": "Stop", "stop_hook_active": false, "last_assistant_message": "Done." }
+{
+  "session_id": "a26efd0f-4e49-4eec-ad53-424614ff79f5",
+  "transcript_path": "/home/user/.claude/projects/-home-user-project/a26efd0f-4e49-4eec-ad53-424614ff79f5.jsonl",
+  "cwd": "__CWD__",
+  "prompt_id": "8fd0b70f-4223-40c0-8c24-901a29dffb28",
+  "permission_mode": "acceptEdits",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "Stop",
+  "stop_hook_active": false,
+  "last_assistant_message": "ok",
+  "background_tasks": [],
+  "session_crons": []
+}

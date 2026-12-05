@@ -1,1 +1,17 @@
-{ "session_id": "abc123", "transcript_path": "/home/user/.claude/projects/example/abc123.jsonl", "cwd": "__CWD__", "permission_mode": "default", "hook_event_name": "PreToolUse", "tool_name": "Write", "tool_input": { "file_path": "__CWD__/SPEC.md", "content": "# Spec" }, "tool_use_id": "toolu_02" }
+{
+  "session_id": "50f8eefd-5a2b-4978-9898-9dee2d411472",
+  "transcript_path": "/home/user/.claude/projects/-home-user-project/50f8eefd-5a2b-4978-9898-9dee2d411472.jsonl",
+  "cwd": "__CWD__",
+  "prompt_id": "f6f9070d-7a8e-4919-984f-2b5269a9bb78",
+  "permission_mode": "acceptEdits",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Write",
+  "tool_input": {
+    "file_path": "__CWD__/SPEC.md",
+    "content": "# SPEC: Create hello.txt\n\n```verify\ntest \"$(cat hello.txt)\" = hi\n```\n"
+  },
+  "tool_use_id": "toolu_01BiEhW57zRkp9beY38xafT7"
+}

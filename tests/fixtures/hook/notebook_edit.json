@@ -1,0 +1,20 @@
+{
+  "session_id": "df536026-bfe7-4b8a-896f-e9ad6dfc1138",
+  "transcript_path": "/home/user/.claude/projects/-home-user-project/df536026-bfe7-4b8a-896f-e9ad6dfc1138.jsonl",
+  "cwd": "__CWD__",
+  "prompt_id": "c2d9dbe9-120a-4330-b012-1b573584248d",
+  "permission_mode": "acceptEdits",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PreToolUse",
+  "tool_name": "NotebookEdit",
+  "tool_input": {
+    "notebook_path": "__CWD__/nb.ipynb",
+    "cell_id": "c1",
+    "new_source": "x",
+    "cell_type": "markdown",
+    "edit_mode": "insert"
+  },
+  "tool_use_id": "toolu_015EAY7NgViCC8gcHcR8b4Ff"
+}

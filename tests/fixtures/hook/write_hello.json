@@ -1,0 +1,17 @@
+{
+  "session_id": "3b18a05e-87b9-4199-b54b-5c648c954a99",
+  "transcript_path": "/home/user/.claude/projects/-home-user-project/3b18a05e-87b9-4199-b54b-5c648c954a99.jsonl",
+  "cwd": "__CWD__",
+  "prompt_id": "d88a6713-177f-4640-b077-84f17e73ec44",
+  "permission_mode": "acceptEdits",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Write",
+  "tool_input": {
+    "file_path": "__CWD__/hello.txt",
+    "content": "hi"
+  },
+  "tool_use_id": "toolu_01Hfg4zL5zg4giPYSk8oehJD"
+}

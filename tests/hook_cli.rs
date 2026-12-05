@@ -1,5 +1,6 @@
-//! Runs the real `tequio hook` binary with sample hook JSON from
-//! `tests/fixtures/hook/`, in a temporary project directory.
+//! Runs the real `tequio hook` binary with the hook JSON in `tests/fixtures/hook/`,
+//! in a temporary project directory. The fixtures are payloads captured from
+//! Claude Code 2.1.337, with paths anonymized and `cwd` replaced by `__CWD__`.
 #![cfg(unix)]
 
 use std::fs;
@@ -128,7 +129,7 @@ fn full_flow_from_spec_to_passing_verification() {
     assert!(started.context().contains("SPECIFYING"));
     assert_eq!(project.phase(), "specifying");
 
-    let code_edit = project.hook("pre-tool-use", "edit_source");
+    let code_edit = project.hook("pre-tool-use", "write_hello");
     assert!(code_edit.is_blocked());
     assert!(code_edit.reason().contains("only SPEC.md"));
 
@@ -145,7 +146,7 @@ fn full_flow_from_spec_to_passing_verification() {
     assert!(approval.context().contains("BUILDING"));
     assert_eq!(project.phase(), "building");
 
-    assert!(!project.hook("pre-tool-use", "edit_source").is_blocked());
+    assert!(!project.hook("pre-tool-use", "write_hello").is_blocked());
 
     // `cat` prints "No such file": the block must still come as JSON with exit 0.
     let failing_stop = project.hook("stop", "stop");
@@ -159,6 +160,17 @@ fn full_flow_from_spec_to_passing_verification() {
     let passing_stop = project.hook("stop", "stop");
     assert!(!passing_stop.is_blocked());
     assert_eq!(project.phase(), "idle");
+}
+
+#[test]
+fn specifying_blocks_notebook_edits() {
+    let project = Project::new();
+    project.hook("user-prompt-expansion", "prompt_sdd");
+
+    let reply = project.hook("pre-tool-use", "notebook_edit");
+
+    assert!(reply.is_blocked());
+    assert!(reply.reason().contains("only SPEC.md"));
 }
 
 #[test]
@@ -192,7 +204,7 @@ fn changing_the_spec_after_approval_withdraws_it() {
     let project = approved_project();
     project.write("SPEC.md", "# Spec\n\n```verify\ntrue\n```\n");
 
-    let reply = project.hook("pre-tool-use", "edit_source");
+    let reply = project.hook("pre-tool-use", "write_hello");
 
     assert!(reply.is_blocked());
     assert_eq!(project.phase(), "specifying");
@@ -214,7 +226,7 @@ fn idle_blocks_nothing_and_says_nothing() {
 
     for (event, fixture) in [
         ("session-start", "session_start"),
-        ("pre-tool-use", "edit_source"),
+        ("pre-tool-use", "write_hello"),
         ("stop", "stop"),
     ] {
         let reply = project.hook(event, fixture);

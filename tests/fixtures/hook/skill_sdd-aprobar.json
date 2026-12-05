@@ -1,1 +1,16 @@
-{ "session_id": "abc123", "transcript_path": "/home/user/.claude/projects/example/abc123.jsonl", "cwd": "__CWD__", "permission_mode": "default", "hook_event_name": "PreToolUse", "tool_name": "Skill", "tool_input": { "skill": "sdd-aprobar" }, "tool_use_id": "toolu_03" }
+{
+  "session_id": "3b18a05e-87b9-4199-b54b-5c648c954a99",
+  "transcript_path": "/home/user/.claude/projects/-home-user-project/3b18a05e-87b9-4199-b54b-5c648c954a99.jsonl",
+  "cwd": "__CWD__",
+  "prompt_id": "d88a6713-177f-4640-b077-84f17e73ec44",
+  "permission_mode": "acceptEdits",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Skill",
+  "tool_input": {
+    "skill": "sdd-aprobar"
+  },
+  "tool_use_id": "toolu_01FJ2ZvipWdVcGDJx5mRsHcW"
+}
