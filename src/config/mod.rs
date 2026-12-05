@@ -1,0 +1,382 @@
+//! `tequio.toml`: the user's declared Claude Code configuration.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+/// The only format version this build understands.
+pub const SUPPORTED_VERSION: u32 = 1;
+const FILE_NAME: &str = "tequio.toml";
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub version: u32,
+    #[serde(default)]
+    pub persona: Persona,
+    #[serde(default)]
+    pub skills: Skills,
+    #[serde(default)]
+    pub permissions: Permissions,
+    /// MCP servers by name.
+    #[serde(default)]
+    pub mcp: BTreeMap<String, McpServer>,
+    #[serde(default)]
+    pub flow: Flow,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Persona {
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Skills {
+    /// Names of skills bundled in tequio.
+    #[serde(default)]
+    pub install: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Permissions {
+    #[serde(default)]
+    pub allow: Vec<String>,
+    #[serde(default)]
+    pub deny: Vec<String>,
+}
+
+/// A local server (`command`) or a remote one (`url`), never both.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpServer {
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    pub url: Option<String>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    /// For `url` servers; `http` when left out.
+    pub transport: Option<Transport>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Transport {
+    Http,
+    Sse,
+    Ws,
+}
+
+impl Transport {
+    pub fn name(self) -> &'static str {
+        match self {
+            Transport::Http => "http",
+            Transport::Sse => "sse",
+            Transport::Ws => "ws",
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Flow {
+    /// Install the hooks that enforce the SDD flow.
+    #[serde(default)]
+    pub enforce: bool,
+}
+
+/// Why a configuration was rejected.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ConfigError {
+    /// The file could not be read.
+    Read { path: PathBuf, reason: String },
+    /// Not valid TOML, or not the expected shape; the message points at the line.
+    Syntax(String),
+    /// Valid TOML that breaks a rule; one entry per problem, `field: problem`.
+    Invalid(Vec<String>),
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConfigError::Read { path, reason } => {
+                write!(f, "cannot read {}: {reason}", path.display())
+            }
+            ConfigError::Syntax(message) => write!(f, "{}", message.trim_end()),
+            ConfigError::Invalid(problems) => {
+                writeln!(f, "invalid configuration:")?;
+                for problem in problems {
+                    writeln!(f, "  - {problem}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// `$XDG_CONFIG_HOME/tequio/tequio.toml`, or `~/.config/tequio/tequio.toml`.
+pub fn default_path(home: &Path, xdg_config_home: Option<&Path>) -> PathBuf {
+    xdg_config_home
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| home.join(".config"))
+        .join("tequio")
+        .join(FILE_NAME)
+}
+
+pub fn load(path: &Path) -> Result<Config, ConfigError> {
+    let text = std::fs::read_to_string(path).map_err(|err| ConfigError::Read {
+        path: path.to_path_buf(),
+        reason: err.to_string(),
+    })?;
+    parse(&text)
+}
+
+pub fn parse(text: &str) -> Result<Config, ConfigError> {
+    let config: Config =
+        toml::from_str(text).map_err(|err| ConfigError::Syntax(err.to_string()))?;
+    let problems = validate(&config);
+    if problems.is_empty() {
+        Ok(config)
+    } else {
+        Err(ConfigError::Invalid(problems))
+    }
+}
+
+fn validate(config: &Config) -> Vec<String> {
+    let mut problems = Vec::new();
+    if config.version != SUPPORTED_VERSION {
+        problems.push(format!(
+            "version: {} is not supported, this tequio reads version {SUPPORTED_VERSION}",
+            config.version
+        ));
+    }
+    check_names("skills.install", &config.skills.install, &mut problems);
+    check_names(
+        "permissions.allow",
+        &config.permissions.allow,
+        &mut problems,
+    );
+    check_names("permissions.deny", &config.permissions.deny, &mut problems);
+    let denied: BTreeSet<&str> = config.permissions.deny.iter().map(String::as_str).collect();
+    for rule in &config.permissions.allow {
+        if denied.contains(rule.as_str()) {
+            problems.push(format!(
+                "permissions: \"{rule}\" is in both allow and deny; Claude Code applies deny"
+            ));
+        }
+    }
+    for (name, server) in &config.mcp {
+        check_mcp(name, server, &mut problems);
+    }
+    problems
+}
+
+/// Entries must be non-empty and listed once.
+fn check_names(field: &str, values: &[String], problems: &mut Vec<String>) {
+    let mut seen = BTreeSet::new();
+    for (index, value) in values.iter().enumerate() {
+        if value.trim().is_empty() {
+            problems.push(format!("{field}[{index}]: is empty"));
+        } else if !seen.insert(value.as_str()) {
+            problems.push(format!("{field}: \"{value}\" is listed more than once"));
+        }
+    }
+}
+
+fn check_mcp(name: &str, server: &McpServer, problems: &mut Vec<String>) {
+    let field = format!("mcp.{name}");
+    match (&server.command, &server.url) {
+        (None, None) => problems.push(format!("{field}: needs command or url")),
+        (Some(_), Some(_)) => problems.push(format!(
+            "{field}: has both command and url, a server is either local or remote"
+        )),
+        (Some(command), None) => {
+            if command.trim().is_empty() {
+                problems.push(format!("{field}.command: is empty"));
+            }
+            for (key, present) in [
+                ("headers", !server.headers.is_empty()),
+                ("transport", server.transport.is_some()),
+            ] {
+                if present {
+                    problems.push(format!("{field}.{key}: only applies to url servers"));
+                }
+            }
+        }
+        (None, Some(url)) => {
+            if !(url.starts_with("https://")
+                || url.starts_with("http://")
+                || url.starts_with("wss://")
+                || url.starts_with("ws://"))
+            {
+                problems.push(format!(
+                    "{field}.url: must start with https://, http://, wss:// or ws://"
+                ));
+            }
+            for (key, present) in [
+                ("args", !server.args.is_empty()),
+                ("env", !server.env.is_empty()),
+            ] {
+                if present {
+                    problems.push(format!("{field}.{key}: only applies to command servers"));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn problems(text: &str) -> Vec<String> {
+        match parse(text) {
+            Err(ConfigError::Invalid(problems)) => problems,
+            other => panic!("expected validation problems, got {other:?}"),
+        }
+    }
+
+    fn syntax_error(text: &str) -> String {
+        match parse(text) {
+            Err(ConfigError::Syntax(message)) => message,
+            other => panic!("expected a syntax error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_example_file_is_valid() {
+        let example = include_str!("../../examples/tequio.toml");
+        let config = parse(example).unwrap();
+        assert!(config.persona.enabled);
+        assert!(config.flow.enforce);
+        assert!(!config.mcp.is_empty());
+    }
+
+    #[test]
+    fn only_the_version_is_required() {
+        let config = parse("version = 1").unwrap();
+        assert!(!config.persona.enabled);
+        assert!(config.skills.install.is_empty());
+        assert!(config.permissions.allow.is_empty());
+        assert!(config.mcp.is_empty());
+        assert!(!config.flow.enforce);
+    }
+
+    #[test]
+    fn missing_version_is_a_syntax_error() {
+        assert!(syntax_error("[persona]\nenabled = true").contains("version"));
+    }
+
+    #[test]
+    fn unknown_keys_are_rejected_with_their_line() {
+        let message = syntax_error("version = 1\n\n[persona]\nenable = true\n");
+        assert!(message.contains("enable"), "{message}");
+        assert!(message.contains("line 4"), "{message}");
+    }
+
+    #[test]
+    fn wrong_types_are_rejected() {
+        let message = syntax_error("version = 1\n[skills]\ninstall = \"sdd\"\n");
+        assert!(message.contains("install"), "{message}");
+    }
+
+    #[test]
+    fn unsupported_version() {
+        assert_eq!(
+            problems("version = 2"),
+            ["version: 2 is not supported, this tequio reads version 1"]
+        );
+    }
+
+    #[test]
+    fn empty_and_repeated_entries() {
+        let found = problems(
+            "version = 1\n[skills]\ninstall = [\"sdd\", \"sdd\"]\n\
+             [permissions]\nallow = [\"Read\", \" \"]\n",
+        );
+        assert_eq!(
+            found,
+            [
+                "skills.install: \"sdd\" is listed more than once",
+                "permissions.allow[1]: is empty",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_rule_in_allow_and_deny() {
+        let found = problems(
+            "version = 1\n[permissions]\nallow = [\"Bash(rm:*)\"]\ndeny = [\"Bash(rm:*)\"]\n",
+        );
+        assert_eq!(
+            found,
+            ["permissions: \"Bash(rm:*)\" is in both allow and deny; Claude Code applies deny"]
+        );
+    }
+
+    #[test]
+    fn mcp_needs_command_or_url() {
+        assert_eq!(
+            problems("version = 1\n[mcp.context7]\nargs = [\"x\"]\n"),
+            ["mcp.context7: needs command or url"]
+        );
+    }
+
+    #[test]
+    fn mcp_cannot_have_both() {
+        assert_eq!(
+            problems("version = 1\n[mcp.x]\ncommand = \"npx\"\nurl = \"https://a\"\n"),
+            ["mcp.x: has both command and url, a server is either local or remote"]
+        );
+    }
+
+    #[test]
+    fn mcp_fields_must_match_the_kind() {
+        assert_eq!(
+            problems(
+                "version = 1\n[mcp.local]\ncommand = \"npx\"\ntransport = \"http\"\n\
+                 [mcp.remote]\nurl = \"https://a\"\nargs = [\"x\"]\n"
+            ),
+            [
+                "mcp.local.transport: only applies to url servers",
+                "mcp.remote.args: only applies to command servers",
+            ]
+        );
+    }
+
+    #[test]
+    fn mcp_url_needs_a_scheme() {
+        assert_eq!(
+            problems("version = 1\n[mcp.x]\nurl = \"example.com/mcp\"\n"),
+            ["mcp.x.url: must start with https://, http://, wss:// or ws://"]
+        );
+    }
+
+    #[test]
+    fn unknown_transport_is_rejected() {
+        let message =
+            syntax_error("version = 1\n[mcp.x]\nurl = \"https://a\"\ntransport = \"grpc\"\n");
+        assert!(message.contains("grpc"), "{message}");
+    }
+
+    #[test]
+    fn default_path_prefers_xdg() {
+        let home = Path::new("/home/u");
+        assert_eq!(
+            default_path(home, None),
+            Path::new("/home/u/.config/tequio/tequio.toml")
+        );
+        assert_eq!(
+            default_path(home, Some(Path::new("/xdg"))),
+            Path::new("/xdg/tequio/tequio.toml")
+        );
+    }
+}

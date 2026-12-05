@@ -1,8 +1,10 @@
+mod config;
 mod doctor;
 mod flow;
+mod plan;
 
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
@@ -19,6 +21,12 @@ struct Cli {
 enum Command {
     /// Check that Claude Code is installed and reachable
     Doctor,
+    /// Show what applying tequio.toml would change, without writing anything
+    Plan {
+        /// The configuration file [default: ~/.config/tequio/tequio.toml]
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
     /// Run the SDD flow for a Claude Code hook event (reads the hook JSON on stdin)
     Hook {
         #[arg(value_enum)]
@@ -29,6 +37,7 @@ enum Command {
 fn main() -> ExitCode {
     match Cli::parse().command {
         Command::Doctor => run_doctor(),
+        Command::Plan { config } => run_plan(config),
         Command::Hook { event } => run_hook(event),
     }
 }
@@ -54,6 +63,41 @@ fn run_hook(event: flow::hook::Event) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn run_plan(config_path: Option<PathBuf>) -> ExitCode {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        eprintln!("✗ HOME is not set");
+        return ExitCode::FAILURE;
+    };
+    let config_path = config_path.unwrap_or_else(|| {
+        let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+        config::default_path(&home, xdg.as_deref())
+    });
+
+    let config = match config::load(&config_path) {
+        Ok(config) => config,
+        // A read error already names the file.
+        Err(err @ config::ConfigError::Read { .. }) => {
+            eprintln!("✗ {err}");
+            return ExitCode::FAILURE;
+        }
+        Err(err) => {
+            eprintln!("✗ {}: {err}", config_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let current = match plan::current::read(&home) {
+        Ok(current) => current,
+        Err(err) => {
+            eprintln!("✗ {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    println!("✓ {} is valid\n", config_path.display());
+    println!("{}", plan::build(&config, &current));
+    ExitCode::SUCCESS
 }
 
 fn run_doctor() -> ExitCode {

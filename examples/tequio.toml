@@ -1,0 +1,44 @@
+# tequio.toml: the Claude Code setup tequio keeps in place.
+#
+# Default location: ~/.config/tequio/tequio.toml ($XDG_CONFIG_HOME/tequio/tequio.toml
+# when XDG_CONFIG_HOME is set). Another file: `tequio plan --config <path>`.
+#
+# tequio only manages what this file declares: anything else already in your
+# Claude Code configuration is left alone.
+
+# Format version. Required.
+version = 1
+
+# The short persona tequio bundles, added to ~/.claude/CLAUDE.md.
+[persona]
+enabled = true
+
+# Skills bundled in tequio, installed into ~/.claude/skills/.
+[skills]
+install = ["sdd"]
+
+# Permission rules for ~/.claude/settings.json, in Claude Code's syntax.
+# Claude Code checks deny before allow, so a rule cannot be in both lists.
+[permissions]
+allow = [
+  "Bash(cargo test:*)",
+  "Bash(git status)",
+]
+deny = [
+  "Read(./.env)",
+]
+
+# MCP servers, available in every project. A server is either local
+# (`command`, with optional `args` and `env`) or remote (`url`, with optional
+# `headers` and `transport` = "http" (default), "sse" or "ws").
+[mcp.context7]
+command = "npx"
+args = ["-y", "@upstash/context7-mcp"]
+
+[mcp.docs]
+url = "https://mcp.example.com/mcp"
+
+# Install the hooks that enforce the SDD flow: no code edits before
+# /sdd-aprobar, and no finishing until the spec's verify command passes.
+[flow]
+enforce = true
